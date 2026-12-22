@@ -19,6 +19,19 @@ process.on('message', async ({ id, action, value }) => {
       options.proxy = value.proxy;
       const response = await loader.fetch(value.url, value.init);
       result = { status: response.status, headers: [...response.headers], body: await response.text() };
+    } else if (action === 'models') {
+      auth = value.auth;
+      options.proxy = value.proxy;
+      try {
+        const models = await hooks.provider.models({ models: {} }, { auth, refresh: value.refresh });
+        result = { ok: true, models: Object.keys(models) };
+      } catch (error) {
+        result = { ok: false, status: error.status, signIn: error.signIn, message: error.message };
+      }
+    } else if (action === 'usage') {
+      auth = value.auth;
+      options.proxy = value.proxy;
+      result = await hooks.auth.usage(async () => auth, {});
     } else throw new Error(`Unknown test action: ${action}`);
     process.send({ id, result });
   } catch (error) {

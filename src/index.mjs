@@ -29,13 +29,62 @@ export default {
     // Track the active backend conversation per session/account/proxy.
     // Reuse when unchanged; transparently allocate a fresh conversation on switch or 409.
     const bindings = new Map();
+    // Track per-account probe slots so manual refreshes bypass the Go backend's 60s model cache
+    // while sharing the same sessionKey guard and sending an identical trimmed Cookie upstream.
+    const probeSlots = new Map();
     const digest = value => createHash('sha256').update(value).digest('hex');
+    const sessionOwner = key => {
+      const cookie = key.trim();
+      const session = cookie.includes('=') ? cookie.split(';').map(x => x.trim()).find(x => x.startsWith('sessionKey='))?.slice(11) : cookie;
+      return digest(session ?? cookie);
+    };
     // Check the bundled executable on loading, even before the first account signs in.
     await bridge.start();
     const command = (method, auth, extra = {}) => {
       if (auth?.type !== 'api' || typeof auth.key !== 'string') throw new BackendError('Sign in with a Claude sessionKey or Cookie', 401);
       // The Go transport does not use the host's Bun fetch proxy routing.
       return { method, auth: { key: auth.key }, origin, proxy: options.proxy ?? 'direct', ...extra };
+    };
+    const probeModels = async (auth, { fresh = false, signal } = {}) => {
+      if (auth?.type !== 'api' || typeof auth.key !== 'string' || !auth.key.trim()) {
+        throw new BackendError('Sign in with a Claude sessionKey or Cookie', 401);
+      }
+      const now = Date.now();
+      for (const [k, entry] of probeSlots) if (now - entry.used >= 30 * 60_000) probeSlots.delete(k);
+      const proxy = options.proxy ?? 'direct';
+      const bucketKey = `${sessionOwner(auth.key)}\0${proxy}`;
+      let entry = probeSlots.get(bucketKey);
+      if (!entry) {
+        entry = { used: now, slots: new Map() };
+        probeSlots.set(bucketKey, entry);
+      }
+      entry.used = now;
+      let slot = 0;
+      if (fresh) {
+        let picked = -1;
+        for (let s = 0; s <= 8; s++) {
+          if (now - (entry.slots.get(s) ?? 0) >= 60_000) { picked = s; break; }
+        }
+        if (picked >= 0) {
+          slot = picked;
+        } else {
+          let oldestAt = Infinity;
+          for (const [s, at] of entry.slots) {
+            if (at < oldestAt) { oldestAt = at; slot = s; }
+          }
+        }
+      }
+      let probeKey = slot === 0 ? auth.key : auth.key.trim() + ' '.repeat(slot);
+      if (slot > 0 && probeKey === auth.key) probeKey += ' ';
+      const probeAuth = slot === 0 ? auth : { ...auth, key: probeKey };
+      try {
+        const ids = await bridge.call(command('models', probeAuth), signal);
+        entry.slots.set(slot, Date.now());
+        return ids;
+      } catch (error) {
+        if (error instanceof BackendError && error.status === 403) error.signIn = 'expired';
+        throw error;
+      }
     };
     return {
       'chat.headers': async ({ sessionID, model }, output) => {
@@ -71,9 +120,7 @@ export default {
                 if (id) {
                   const now = Date.now();
                   for (const [key, value] of bindings) if (now - value.used >= 30 * 60_000) bindings.delete(key);
-                  const cookie = auth.key.trim();
-                  const session = cookie.includes('=') ? cookie.split(';').map(x => x.trim()).find(x => x.startsWith('sessionKey='))?.slice(11) : cookie;
-                  owner = digest(session ?? cookie);
+                  owner = sessionOwner(auth.key);
                   const prior = bindings.get(id);
                   if (!prior && bindings.size >= 1024) throw new BackendError('Conversation binding capacity is busy; wait for idle sessions to expire', 429, '60');
                   // Reuse the active backend conversation for the same account & proxy;
@@ -127,12 +174,49 @@ export default {
             },
           };
         },
+        async usage(getAuth, _provider, { signal } = {}) {
+          const auth = await getAuth();
+          if (auth?.type !== 'api' || typeof auth.key !== 'string' || !auth.key.trim()) {
+            return { plan: 'Claude Web', error: 'Sign in with a Claude sessionKey or Cookie', signIn: 'expired' };
+          }
+          try {
+            const ids = await probeModels(auth, { fresh: true, signal });
+            return {
+              plan: 'Claude Web',
+              windows: [{ name: 'Credential', aside: true, display: `Valid (${ids.length} models)` }],
+              signIn: 'renewed',
+            };
+          } catch (error) {
+            if (signal?.aborted) throw signal.reason ?? error;
+            const status = error?.status;
+            if (status === 401 || status === 403) {
+              return {
+                plan: 'Claude Web',
+                error: `Sign-in has expired or been refused (HTTP ${status}); please sign in again`,
+                signIn: 'expired',
+              };
+            }
+            if (status === 429) {
+              const wait = error.retryAfter ? ` (retry after ${error.retryAfter}s)` : '';
+              return {
+                plan: 'Claude Web',
+                error: `Claude account is rate limited (HTTP 429)${wait}`,
+                signIn: 'kept',
+              };
+            }
+            return {
+              plan: 'Claude Web',
+              error: error instanceof BackendError ? error.message : 'Credential check failed',
+              signIn: 'kept',
+            };
+          }
+        },
       },
       provider: {
         id: PROVIDER,
-        async models(provider, { auth } = {}) {
+        async models(provider, { auth, signal, refresh } = {}) {
           if (!auth) return provider.models;
-          const ids = await bridge.call(command('models', auth));
+          const ids = await probeModels(auth, { fresh: Boolean(refresh), signal });
           return Object.fromEntries(ids.map(id => [id, {
             id, name: id, api: { id, url: 'https://claude-web.invalid/v1', npm: '@ai-sdk/anthropic' },
             // These are adapter planning limits, not claims about the subscription's limits.
