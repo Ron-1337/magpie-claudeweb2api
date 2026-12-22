@@ -1,6 +1,6 @@
 import { Bridge, BackendError } from './bridge.mjs';
 import { prepare, response, errorBody } from './protocol.mjs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 
 const PROVIDER = 'claude-web';
@@ -26,8 +26,8 @@ export default {
     }
     const icon = `data:image/png;base64,${(await readFile(new URL('../assets/icon-small.png', import.meta.url))).toString('base64')}`;
     const bridge = new Bridge();
-    // Bind a session to its original login. Magpie may select another account
-    // later; refuse that switch instead of silently forking the web dialogue.
+    // Track the active backend conversation per session/account/proxy.
+    // Reuse when unchanged; transparently allocate a fresh conversation on switch or 409.
     const bindings = new Map();
     const digest = value => createHash('sha256').update(value).digest('hex');
     // Check the bundled executable on loading, even before the first account signs in.
@@ -66,33 +66,55 @@ export default {
                 const auth = await getAuth();
                 const cmd = command('complete', auth, { completion: p.completion });
                 const id = p.completion.conversation_id;
+                let backendId = id;
+                let owner;
                 if (id) {
                   const now = Date.now();
                   for (const [key, value] of bindings) if (now - value.used >= 30 * 60_000) bindings.delete(key);
                   const cookie = auth.key.trim();
                   const session = cookie.includes('=') ? cookie.split(';').map(x => x.trim()).find(x => x.startsWith('sessionKey='))?.slice(11) : cookie;
-                  const owner = digest(session ?? cookie);
+                  owner = digest(session ?? cookie);
                   const prior = bindings.get(id);
-                  if (prior && (prior.owner !== owner || prior.proxy !== cmd.proxy)) throw new BackendError('This conversation is bound to another account or proxy; pin the original account or start a new conversation_id', 409);
                   if (!prior && bindings.size >= 1024) throw new BackendError('Conversation binding capacity is busy; wait for idle sessions to expire', 429, '60');
-                  bindings.set(id, { owner, proxy: cmd.proxy, used: now });
+                  // Reuse the active backend conversation for the same account & proxy;
+                  // start a fresh backend conversation on account/proxy switch instead of returning 409.
+                  backendId = !prior ? id : (prior.owner === owner && prior.proxy === cmd.proxy ? prior.backendId : randomUUID());
+                  bindings.set(id, { owner, proxy: cmd.proxy, backendId, used: now });
                 }
-                const upstreamSource = await bridge.open(cmd, init.signal);
-                let closed = false, receivedHead = false;
-                const close = () => {
-                  if (closed) return;
-                  closed = true;
-                  upstreamSource.close();
-                  if (id && receivedHead && !p.keepConversation) {
-                    // A fast upstream may already have committed before the
-                    // local parser stops. Discard also covers that late race.
-                    void bridge.call({ ...cmd, method: 'discard', completion: { conversation_id: id, turn_key: cmd.completion.turn_key } }).catch(() => {});
+                const openTurn = async (conversationId, turnKey) => {
+                  const turnCmd = { ...cmd, completion: { ...p.completion, conversation_id: conversationId, turn_key: turnKey } };
+                  const upstreamSource = await bridge.open(turnCmd, init.signal);
+                  let closed = false, receivedHead = false;
+                  const close = () => {
+                    if (closed) return;
+                    closed = true;
+                    upstreamSource.close();
+                    if (conversationId && receivedHead && !p.keepConversation) {
+                      // A fast upstream may already have committed before the
+                      // local parser stops. Discard also covers that late race.
+                      void bridge.call({ ...turnCmd, method: 'discard', completion: { conversation_id: conversationId, turn_key: turnKey } }).catch(() => {});
+                    }
+                  };
+                  const wrapped = { next: () => upstreamSource.next(), close, return: () => upstreamSource.return(), [Symbol.asyncIterator]() { return this; } };
+                  try {
+                    const first = await wrapped.next();
+                    if (first.done || first.value.event !== 'head') throw new BackendError('Backend returned no response headers');
+                    receivedHead = true;
+                    return wrapped;
+                  } catch (error) {
+                    wrapped.close();
+                    throw error;
                   }
                 };
-                source = { next: () => upstreamSource.next(), close, return: () => upstreamSource.return(), [Symbol.asyncIterator]() { return this; } };
-                const first = await source.next();
-                if (first.done || first.value.event !== 'head') throw new BackendError('Backend returned no response headers');
-                receivedHead = true;
+                try {
+                  source = await openTurn(backendId, p.completion.turn_key);
+                } catch (error) {
+                  // On 409 (e.g. duplicate turn retry), transparently recreate a fresh backend conversation once.
+                  if (!id || error?.status !== 409 || init.signal?.aborted) throw error;
+                  backendId = randomUUID();
+                  bindings.set(id, { owner, proxy: cmd.proxy, backendId, used: Date.now() });
+                  source = await openTurn(backendId, randomUUID());
+                }
                 return await response(source, p, init.signal);
               } catch (error) {
                 source?.close();

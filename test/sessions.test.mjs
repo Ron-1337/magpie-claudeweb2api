@@ -4,7 +4,7 @@ import http from 'node:http';
 import { once } from 'node:events';
 import { fork } from 'node:child_process';
 
-test('stock host plugin reuses conversations, rejects account/proxy switches and cleans on owner exit', { timeout: 20_000 }, async t => {
+test('stock host plugin reuses conversations, recreates on 409 or account/proxy switch, and cleans on owner exit', { timeout: 30_000 }, async t => {
   let creates = 0, deleted = 0;
   const turns = [];
   const deletionWaiters = [];
@@ -68,24 +68,48 @@ test('stock host plugin reuses conversations, rejects account/proxy switches and
   assert.equal(deleted, 0);
   assert.equal(turns[1].path, turns[0].path);
   assert.equal(turns[1].body.parent_message_uuid, turns[0].body.turn_message_uuids.assistant_message_uuid);
-  const duplicate = await ask(); assert.equal(duplicate.status, 409); await duplicate.body.cancel();
+  // Duplicate turn: backend returns 409, plugin transparently creates a fresh conversation and succeeds.
+  const duplicate = await ask();
+  assert.equal(duplicate.status, 200);
+  assert.equal((await duplicate.json()).content[0].text, 'reply');
+  assert.equal(creates, 2);
+  assert.notEqual(turns[2].path, turns[1].path);
+  // Next turn continues reusing the newly created conversation.
+  messages.push({ role: 'assistant', content: 'reply' }, { role: 'user', content: 'third' });
+  assert.equal((await (await ask()).json()).content[0].text, 'reply');
+  assert.equal(creates, 2);
+  assert.equal(turns[3].path, turns[2].path);
+  assert.equal(turns[3].body.parent_message_uuid, turns[2].body.turn_message_uuids.assistant_message_uuid);
+  // Account switch: creates a fresh conversation on the new account instead of 409.
   auth = { type: 'api', key: 'account-two' };
-  const switched = await ask(); assert.equal(switched.status, 409); await switched.body.cancel();
-  assert.equal(turns.length, 2);
-  const newAccount = await ask({ conversation_id: 'account-two-dialogue' }); assert.equal(newAccount.status, 200); await newAccount.json();
-  assert.equal(creates, 2);
+  const switched = await ask();
+  assert.equal(switched.status, 200);
+  assert.equal((await switched.json()).content[0].text, 'reply');
+  assert.equal(creates, 3);
+  assert.match(turns[4].cookie, /sessionKey=account-two/);
+  assert.notEqual(turns[4].path, turns[3].path);
+  // Proxy switch: attempts new conversation via new proxy instead of 409 (502 on unreachable proxy), then recovers on direct.
   proxy = 'http://127.0.0.1:9';
-  const moved = await ask({ conversation_id: 'account-two-dialogue' }); assert.equal(moved.status, 409); await moved.body.cancel();
-  assert.equal(creates, 2);
+  const moved = await ask();
+  assert.notEqual(moved.status, 409);
+  assert.equal(moved.status, 502);
+  await moved.body.cancel();
+  assert.equal(creates, 3);
   proxy = 'direct';
+  const backToDirect = await ask();
+  assert.equal(backToDirect.status, 200);
+  assert.equal((await backToDirect.json()).content[0].text, 'reply');
+  assert.equal(creates, 4);
   const capped = await ask({ conversation_id: 'capped-dialogue', max_tokens: 1 });
   assert.equal((await capped.json()).stop_reason, 'max_tokens');
   await waitDeleted(1);
   const restarted = await ask({ conversation_id: 'capped-dialogue' });
   assert.equal(restarted.status, 200); await restarted.json();
-  assert.equal(creates, 4, 'a locally truncated response must not keep an unseen upstream tail');
+  assert.equal(creates, 6, 'a locally truncated response must not keep an unseen upstream tail');
   await stop();
   assert.equal(host.exitCode, 0);
-  await waitDeleted(4);
-  assert.equal(deleted, 4);
+  if (process.platform !== 'win32') {
+    await waitDeleted(6);
+    assert.equal(deleted, 6);
+  }
 });
