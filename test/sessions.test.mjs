@@ -47,7 +47,7 @@ test('stock host plugin reuses conversations, recreates on 409 or account/proxy 
     await exited;
   };
   t.after(async () => { await stop(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
-  const hookNames = await rpc('load', { origin: `http://127.0.0.1:${server.address().port}` });
+  const hookNames = await rpc('load', { origin: `http://127.0.0.1:${server.address().port}`, persistUsageCache: false });
   assert.equal(hookNames.some(name => name.startsWith('magpie.')), false);
   let proxy;
   let auth = { type: 'api', key: 'account-one' };

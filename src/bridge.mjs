@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process';
-import { access, readFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { access, chmod, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { dirname, basename } from 'node:path';
+import { dirname, basename, join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
+import { defaultCacheDir } from './cache.mjs';
 
 export class BackendError extends Error {
   constructor(message, status = 502, retryAfter) {
@@ -17,6 +19,81 @@ export class BackendError extends Error {
 const MAX_QUEUE = 8 * 1024 * 1024;
 const MAX_LINE = 4 * 1024 * 1024;
 const MAX_COMMAND = 16 * 1024 * 1024 - 1;
+const SHA256_RE = /^[a-f0-9]{64}$/i;
+
+function loadPackageMeta() {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    const version = typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.0.0';
+    let repo = 'Ron-1337/magpie-claudeweb2api';
+    const rawUrl = typeof pkg.repository === 'string' ? pkg.repository : pkg.repository?.url;
+    if (typeof rawUrl === 'string') {
+      const match = rawUrl.match(/github\.com[/:]([^/]+\/[^/.#?]+?)(?:\.git)?$/i);
+      if (match) repo = match[1];
+    }
+    return { version, repo };
+  } catch {
+    return { version: '0.0.0', repo: 'Ron-1337/magpie-claudeweb2api' };
+  }
+}
+
+const PKG_META = loadPackageMeta();
+
+export function platformBinaryName(platform = process.platform, arch = process.arch) {
+  const suffix = platform === 'win32' ? '.exe' : '';
+  return `claudeweb-${platform}-${arch}${suffix}`;
+}
+
+export function releaseAssetUrl({ repo = PKG_META.repo, version = PKG_META.version, releaseBaseUrl, releaseMirror, asset }) {
+  const base = releaseBaseUrl
+    ? releaseBaseUrl.replace(/\/+$/, '')
+    : `https://github.com/${repo}/releases/download/v${version}`;
+  const raw = `${base}/${asset}`;
+  if (!releaseMirror) return raw;
+  const mirror = releaseMirror.trim();
+  if (!mirror) return raw;
+  if (mirror.includes('{url}')) return mirror.replaceAll('{url}', raw);
+  return mirror.endsWith('/') ? `${mirror}${raw}` : `${mirror}/${raw}`;
+}
+
+async function fileExecutable(path) {
+  try {
+    await access(path, process.platform === 'win32' ? constants.F_OK : constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function sha256File(path) {
+  return createHash('sha256').update(await readFile(path)).digest('hex');
+}
+
+async function verifyAgainstChecksums(binaryPath, checksumsPath) {
+  try {
+    const hashes = JSON.parse(await readFile(checksumsPath, 'utf8'));
+    const expected = hashes?.[basename(binaryPath)];
+    if (typeof expected !== 'string' || !SHA256_RE.test(expected)) return false;
+    return (await sha256File(binaryPath)).toLowerCase() === expected.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+async function fetchBuffer(fetchImpl, url, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error(`Timed out downloading ${url}`)), timeoutMs);
+  try {
+    const res = await fetchImpl(url, { redirect: 'follow', signal: controller.signal });
+    if (!res.ok) throw new BackendError(`Failed to download backend asset (HTTP ${res.status})`, 503);
+    return Buffer.from(await res.arrayBuffer());
+  } catch (error) {
+    if (error instanceof BackendError) throw error;
+    throw new BackendError(`Could not download backend asset: ${error?.message ?? 'network error'}`, 503);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 class Inbox {
   queue = [];
@@ -53,16 +130,42 @@ class Inbox {
 export class Bridge {
   #child;
   #starting;
+  #downloading;
   #pending = new Map();
   #closed = false;
+  #explicitBinary;
   #binary;
+  #preferLocal;
   #spawn;
   #stopping;
+  #version;
+  #repo;
+  #releaseBaseUrl;
+  #releaseMirror;
+  #cacheDir;
+  #fetch;
 
-  constructor({ binary, spawnProcess = spawn } = {}) {
-    const suffix = process.platform === 'win32' ? '.exe' : '';
-    this.#binary = binary ?? fileURLToPath(new URL(`../bin/claudeweb-${process.platform}-${process.arch}${suffix}`, import.meta.url));
+  constructor({
+    binary,
+    spawnProcess = spawn,
+    version = PKG_META.version,
+    repo = PKG_META.repo,
+    releaseBaseUrl,
+    releaseMirror,
+    cacheDir,
+    preferLocal,
+    fetchImpl = globalThis.fetch,
+  } = {}) {
+    this.#explicitBinary = binary ?? null;
+    this.#binary = binary ?? null;
+    this.#preferLocal = preferLocal ?? !releaseBaseUrl;
     this.#spawn = spawnProcess;
+    this.#version = version;
+    this.#repo = repo;
+    this.#releaseBaseUrl = releaseBaseUrl;
+    this.#releaseMirror = releaseMirror;
+    this.#cacheDir = cacheDir ?? defaultCacheDir();
+    this.#fetch = fetchImpl;
   }
 
   async start() {
@@ -72,14 +175,113 @@ export class Bridge {
     return this.#starting;
   }
 
-  async #launch() {
-    try { await access(this.#binary, process.platform === 'win32' ? constants.F_OK : constants.X_OK); }
-    catch { throw new BackendError(`No packaged backend for ${process.platform}/${process.arch}. Build with npm run build or install a release package.`, 503); }
+  async #resolveBinary() {
+    const name = platformBinaryName();
+
+    // 1. Explicit binary path (used by tests or custom overrides).
+    if (this.#explicitBinary) {
+      if (!await fileExecutable(this.#explicitBinary)) {
+        throw new BackendError(`No packaged backend for ${process.platform}/${process.arch}. Build with npm run build or install a release package.`, 503);
+      }
+      const siblingChecksums = join(dirname(this.#explicitBinary), 'checksums.json');
+      if (await verifyAgainstChecksums(this.#explicitBinary, siblingChecksums)) {
+        return this.#explicitBinary;
+      }
+      throw new BackendError('Packaged backend checksum is missing or invalid. Rebuild or reinstall the release package.', 503);
+    }
+
+    // 2. Local development binary under ../bin/ (if built via npm run build).
+    if (this.#preferLocal) {
+      const localBin = fileURLToPath(new URL(`../bin/${name}`, import.meta.url));
+      const localChecksums = fileURLToPath(new URL('../bin/checksums.json', import.meta.url));
+      if (await fileExecutable(localBin)) {
+        if (await verifyAgainstChecksums(localBin, localChecksums)) {
+          return localBin;
+        }
+        throw new BackendError('Local backend checksum is missing or invalid. Rebuild with npm run build.', 503);
+      }
+    }
+
+    // 3. Versioned OS cache directory.
+    const binRoot = join(this.#cacheDir, 'bin');
+    const versionDir = join(binRoot, `v${this.#version}`);
+    const cachedBin = join(versionDir, name);
+    const cachedChecksums = join(versionDir, 'checksums.json');
+    if (await fileExecutable(cachedBin) && await verifyAgainstChecksums(cachedBin, cachedChecksums)) {
+      return cachedBin;
+    }
+
+    // 4. Download matching single-platform binary + checksums.json from GitHub Release (singleflight).
+    if (!this.#downloading) {
+      this.#downloading = this.#downloadReleaseBinary(binRoot, versionDir, name, cachedBin, cachedChecksums)
+        .finally(() => { this.#downloading = null; });
+    }
+    return this.#downloading;
+  }
+
+  async #downloadReleaseBinary(binRoot, versionDir, name, cachedBin, cachedChecksums) {
+    if (typeof this.#fetch !== 'function') {
+      throw new BackendError('No fetch implementation available to download backend binary.', 503);
+    }
+    const checksumsUrl = releaseAssetUrl({
+      repo: this.#repo,
+      version: this.#version,
+      releaseBaseUrl: this.#releaseBaseUrl,
+      releaseMirror: this.#releaseMirror,
+      asset: 'checksums.json',
+    });
+    const binaryUrl = releaseAssetUrl({
+      repo: this.#repo,
+      version: this.#version,
+      releaseBaseUrl: this.#releaseBaseUrl,
+      releaseMirror: this.#releaseMirror,
+      asset: name,
+    });
+
+    const checksumsBuf = await fetchBuffer(this.#fetch, checksumsUrl, 30_000);
+    let hashes;
+    try { hashes = JSON.parse(checksumsBuf.toString('utf8')); }
+    catch { throw new BackendError('Release checksums.json is invalid JSON.', 503); }
+    const expectedHash = hashes?.[name];
+    if (typeof expectedHash !== 'string' || !SHA256_RE.test(expectedHash)) {
+      throw new BackendError(`Release checksums.json has no entry for ${name}.`, 503);
+    }
+
+    const binaryBuf = await fetchBuffer(this.#fetch, binaryUrl, 120_000);
+    const actualHash = createHash('sha256').update(binaryBuf).digest('hex');
+    if (actualHash.toLowerCase() !== expectedHash.toLowerCase()) {
+      throw new BackendError(`Downloaded backend ${name} failed SHA-256 verification.`, 503);
+    }
+
+    if (this.#closed) throw new BackendError('Plugin backend is stopped');
+
+    await mkdir(versionDir, { recursive: true });
+    const tmpBin = join(versionDir, `.${name}.tmp-${randomUUID()}`);
+    const tmpChecksums = join(versionDir, `.checksums.json.tmp-${randomUUID()}`);
     try {
-      const hashes = JSON.parse(await readFile(new URL('../bin/checksums.json', import.meta.url), 'utf8'));
-      const hash = createHash('sha256').update(await readFile(this.#binary)).digest('hex');
-      if (hash !== hashes[basename(this.#binary)]) throw new Error('checksum mismatch');
-    } catch { throw new BackendError('Packaged backend checksum is missing or invalid. Rebuild or reinstall the release package.', 503); }
+      await writeFile(tmpBin, binaryBuf, { mode: 0o755 });
+      if (process.platform !== 'win32') await chmod(tmpBin, 0o755);
+      await rename(tmpBin, cachedBin);
+      await writeFile(tmpChecksums, checksumsBuf, { mode: 0o644 });
+      await rename(tmpChecksums, cachedChecksums);
+    } catch (error) {
+      await rm(tmpBin, { force: true }).catch(() => {});
+      await rm(tmpChecksums, { force: true }).catch(() => {});
+      throw new BackendError(`Could not save downloaded backend binary: ${error?.message ?? 'fs error'}`, 503);
+    }
+
+    // Best-effort cleanup of older cached versions.
+    void readdir(binRoot).then(entries => Promise.all(
+      entries
+        .filter(entry => entry !== `v${this.#version}` && entry.startsWith('v'))
+        .map(entry => rm(join(binRoot, entry), { recursive: true, force: true }).catch(() => {})),
+    )).catch(() => {});
+
+    return cachedBin;
+  }
+
+  async #launch() {
+    this.#binary = await this.#resolveBinary();
     if (this.#closed) throw new BackendError('Plugin backend is stopped');
     // Credentials travel only through the pipe. Do not inherit CLI secrets or install tools at runtime.
     const env = {};

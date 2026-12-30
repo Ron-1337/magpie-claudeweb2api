@@ -12,11 +12,12 @@
 
 ## 当前状态
 
-当前版本 **0.1.6**（个人维护分支 `Ron-1337/magpie-claudeweb2api`），在原版基础上新增了：
-- 对话 SSE 被动采集 `message_limit`（Free 及付费账号均返回 5h / 7d 用量与重置时间）并接入 Magpie `auth.usage()` 面板展示；
-- 验活时检查 `/api/organizations` 的 `active_flags`（识别 `banned` / `restricted` 封禁与临时限制）；
-- 创建网页会话显式携带 `is_temporary: true`（无痕临时对话）；
-- 兼容 Magpie 推理档位生成的 `thinking: adaptive/enabled` 请求，切换账号/代理或遇 409 自动重建会话。
+当前版本 **0.2.0**（个人维护分支 `Ron-1337/magpie-claudeweb2api`），在原版基础上新增了：
+- **去二进制化分发**：Git 仓库不再提交 6 个平台大体积二进制，改为 GitHub Actions 在打 `v*` 标签时自动编译并发布到对应 Release，插件首次启动时仅按当前系统架构下载单个二进制并做 SHA-256 校验；
+- **账号套餐自动识别**：解析 `/api/organizations` 自动区分 `Claude Free` / `Claude Pro` / `Claude Max (5x/20x)` / `Claude Team` / `Claude Enterprise`；
+- **可用模型精准过滤**：优先读取 `/api/organizations/{org}/model_selector/chat`，自动剔除 `disabled` / `upgrade_required` / `deprecated` 模型，仅返回当前账号真正可用的模型；
+- **四层分层缓存**：OS 级版本化二进制缓存 + Go 后端 5 分钟账号目录缓存（`fresh: true` 原生穿透）+ 脱敏 5h/7d 额度持久化缓存（`usage-cache.json`，仅含 SHA-256 哈希与额度窗口，零明文凭据）+ 满额 `message_limit` 自动冷却联动；
+- **存活与临时会话优化**：验活检查 `active_flags` 封禁/限制标记，创建会话显式携带 `is_temporary: true`。
 
 ## 安装与登录
 
@@ -30,7 +31,7 @@ magpie plugin login claude-web
 magpie provider test claude-web
 ```
 
-仓库附带 macOS / Linux / Windows 的 arm64、x64 预编译后端和校验清单，安装时无需 Go 或 Node。Magpie 提供 Bun，插件不会在加载时下载或编译后端。
+插件不再将预编译二进制提交进 Git 仓库。首次调用后端时，插件会按 `package.json` 版本号从 `github.com/Ron-1337/magpie-claudeweb2api/releases/download/v<version>/` 自动下载当前平台所需的单个二进制与 `checksums.json`，校验 SHA-256 后缓存到系统缓存目录（Windows: `%LOCALAPPDATA%\magpie-claudeweb2api`，macOS: `~/Library/Caches/magpie-claudeweb2api`，Linux: `~/.cache/magpie-claudeweb2api`），并自动清理旧版本缓存。本地开发执行 `npm run build` 后会优先使用仓库内 `bin/` 下的本地构建。
 
 登录时粘贴 Claude 的 `sessionKey` 或完整 Cookie。凭据保存在 Magpie 的账号存储中，插件通过私有管道传给后端；请勿将 Cookie 写进插件 Options、README 或公开日志。
 
@@ -65,6 +66,8 @@ magpie plugin add /absolute/path/to/magpie-claudeweb2api
 | 选项 | 说明 |
 | --- | --- |
 | `proxy` | 默认直连；需要代理时填写代理 URL，`direct` 表示直连 |
+| `releaseMirror` | 可选，GitHub Release 二进制下载镜像前缀（如 `https://gh-proxy.com/`），默认直连并自动复用 Magpie 代理 |
+| `persistUsageCache` | 是否将脱敏的 5h/7d 额度与套餐快照缓存到本机 `usage-cache.json`（默认 `true`，仅存 `sha256(sessionKey)`，不含任何凭据） |
 | `effort` | 网页请求的思考强度选项，默认 `medium` |
 | `locale` / `timezone` | 网页请求使用的语言和时区 |
 | `contextLimit` / `outputLimit` | 向 Magpie 声明的规划上限，不代表账号的真实套餐限制 |
@@ -84,7 +87,7 @@ magpie plugin add /absolute/path/to/magpie-claudeweb2api
 
 | 功能 | 支持情况 |
 | --- | --- |
-| 网页模型发现、多个账号 | 支持；账号调度由 Magpie 负责 |
+| 网页模型发现、套餐识别与多账号 | 支持自动识别 Free/Pro/Max/Team/Enterprise，仅返回当前账号可用模型；账号调度由 Magpie 负责 |
 | 文本聊天 | 支持流式和非流式 Anthropic Messages 响应 |
 | 连续对话 | 支持按宿主对话标识或 `conversation_id` 复用网页会话 |
 | 客户端工具 | 支持 `tool_use`、`tool_result`、工具选择和禁止并行；工具由客户端执行 |

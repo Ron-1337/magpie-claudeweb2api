@@ -18,6 +18,7 @@ type command struct {
 	Auth       credentials `json:"auth"`
 	Origin     string      `json:"origin"`
 	Proxy      string      `json:"proxy"`
+	Fresh      bool        `json:"fresh,omitempty"`
 	Completion completion  `json:"completion"`
 }
 type writer struct {
@@ -100,9 +101,15 @@ func serve(ctx context.Context, in io.Reader, out io.Writer) {
 					}
 				case "models":
 					var ids []string
-					ids, err = c.models(reqCtx)
+					ids, err = c.models(reqCtx, cmd.Fresh)
 					if err == nil {
 						_ = w.send(map[string]any{"id": cmd.ID, "result": ids})
+					}
+				case "catalog":
+					var cat *accountCatalog
+					cat, err = c.accountCatalog(reqCtx, cmd.Fresh)
+					if err == nil {
+						_ = w.send(map[string]any{"id": cmd.ID, "result": cat})
 					}
 				case "complete":
 					err = c.complete(reqCtx, cmd.Completion,

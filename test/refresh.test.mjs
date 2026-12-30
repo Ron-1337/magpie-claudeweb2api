@@ -70,7 +70,7 @@ test('refresh and auth.usage perform live credential checks and report expired/v
     await new Promise(resolve => server.close(resolve));
   });
 
-  await rpc('load', { origin: `http://127.0.0.1:${server.address().port}`, proxy: 'direct' });
+  await rpc('load', { origin: `http://127.0.0.1:${server.address().port}`, proxy: 'direct', persistUsageCache: false });
 
   // 1. Non-refresh models call populates cache; second non-refresh call uses cache.
   const validAuth = { type: 'api', key: 'acc-valid' };
@@ -155,7 +155,33 @@ test('passive message_limit capture populates 5h/7d windows and active_flags rep
       if (session === 'acc-restricted') {
         return res.end(JSON.stringify([{ uuid: 'org', active_flags: [{ type: 'consumer_restricted_mode', expires_at: futureISO }] }]));
       }
-      return res.end(JSON.stringify([{ uuid: 'org', active_flags: [] }]));
+      if (session === 'acc-pro') {
+        return res.end(JSON.stringify([{ uuid: 'org-pro', analytics_subscription_plan: 'claude_pro', capabilities: ['chat', 'claude_pro'] }]));
+      }
+      return res.end(JSON.stringify([{ uuid: 'org-free', analytics_subscription_plan: 'claude_free', capabilities: ['chat'], active_flags: [] }]));
+    }
+    if (req.url === '/api/organizations/org-free/model_selector/chat') {
+      return res.end(JSON.stringify({
+        model_selector_config: [{
+          id: 'chat',
+          models: [
+            { id: 'claude-opus-5-6', name: 'Opus 5.6', section: 'main', disabled: true, disabled_reason: { type: 'upgrade_required', required_plan: 'pro' } },
+            { id: 'claude-sonnet-5-6', name: 'Sonnet 5.6', section: 'main' },
+            { id: 'claude-haiku-5-5', name: 'Haiku 5.5', section: 'main' },
+          ],
+        }],
+      }));
+    }
+    if (req.url === '/api/organizations/org-pro/model_selector/chat') {
+      return res.end(JSON.stringify({
+        model_selector_config: [{
+          id: 'chat',
+          models: [
+            { id: 'claude-opus-5-6', name: 'Opus 5.6', section: 'main' },
+            { id: 'claude-sonnet-5-6', name: 'Sonnet 5.6', section: 'main' },
+          ],
+        }],
+      }));
     }
     if (req.url.startsWith('/edge-api/')) {
       return res.end('{"claude_ai_available_models":{"models":[{"model_id":"claude-sonnet-5-6"}]}}');
@@ -214,9 +240,20 @@ test('passive message_limit capture populates 5h/7d windows and active_flags rep
     await new Promise(resolve => server.close(resolve));
   });
 
-  await rpc('load', { origin: `http://127.0.0.1:${server.address().port}`, proxy: 'direct' });
+  await rpc('load', { origin: `http://127.0.0.1:${server.address().port}`, proxy: 'direct', persistUsageCache: false });
 
   const freeAuth = { type: 'api', key: 'acc-free' };
+  const freeModels = await rpc('models', { auth: freeAuth, proxy: 'direct', refresh: false });
+  assert.equal(freeModels.ok, true);
+  assert.deepEqual(freeModels.models, ['claude-sonnet-5-6', 'claude-haiku-5-5']);
+
+  const proAuth = { type: 'api', key: 'acc-pro' };
+  const proModels = await rpc('models', { auth: proAuth, proxy: 'direct', refresh: false });
+  assert.equal(proModels.ok, true);
+  assert.deepEqual(proModels.models, ['claude-opus-5-6', 'claude-sonnet-5-6']);
+  const proUsage = await rpc('usage', { auth: proAuth, proxy: 'direct' });
+  assert.equal(proUsage.plan, 'Claude Pro');
+
   const reply = await rpc('fetch', {
     url: 'https://claude-web.invalid/v1/messages',
     init: { method: 'POST', body: JSON.stringify({ model: 'claude-sonnet-5-6', max_tokens: 100, messages: [{ role: 'user', content: '你好' }] }) },
@@ -226,6 +263,7 @@ test('passive message_limit capture populates 5h/7d windows and active_flags rep
   assert.equal(reply.status, 200);
 
   const usage = await rpc('usage', { auth: freeAuth, proxy: 'direct' });
+  assert.equal(usage.plan, 'Claude Free');
   assert.equal(usage.signIn, 'renewed');
   assert.equal(usage.windows.length, 3);
   assert.deepEqual(usage.windows[0], { name: '5h', span: 18000, used: 4, resetsAt: future5h * 1000 });

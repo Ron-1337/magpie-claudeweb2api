@@ -34,7 +34,9 @@ Magpie 的 `chat.headers` 钩子会自动传递宿主的对话标识。直接调
 后端独立执行以下保护，宿主重复请求也必须经过它们：
 
 - 同一 sessionKey 的请求串行执行，上一个请求结束后至少间隔 1 秒；换模型、附属 Cookie 或代理仍共享保护。
-- 模型列表缓存 60 秒，减少重复发现请求。
+- 账号目录（套餐识别 + 可用模型列表）在 Go 后端内存缓存 5 分钟；手动刷新与 `auth.usage()` 通过 `fresh: true` 原生穿透缓存并重新校验 `active_flags`，遇到 401/403 立即失效。
+- 模型发现优先调用 `/api/organizations/{org}/model_selector/chat` 过滤掉 `disabled` / `upgrade_required` / `deprecated` 模型；回退 `/edge-api/bootstrap` 时对 Free 账号自动过滤非 Sonnet/Haiku 模型。
+- 对话 SSE 捕获的 5h/7d 额度与套餐快照默认以 `sha256(sessionKey)` 脱敏缓存至本机 `usage-cache.json`（不存任何明文 Cookie/对话，可通过 `persistUsageCache: false` 关闭）；若 5h 窗口返回 `rejected` 或已达 100%，同步触发后端冷却至 `resets_at`。
 - HTTP 或 SSE 的 429 触发冷却；支持秒数/HTTP 日期的 `Retry-After`，缺失或无效时默认 60 秒，范围 1 秒至 7 天。
 - HTTP 或 SSE 的 401/403 暂停该 sessionKey 在当前后端进程中的后续请求；更新有效凭据或在网页解决限制后再重新加载。插件没有自动重试、验证码处理或绕过限制的逻辑。
 

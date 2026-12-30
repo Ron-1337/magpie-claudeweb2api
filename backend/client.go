@@ -20,7 +20,32 @@ import (
 	"github.com/bogdanfinn/tls-client/profiles"
 )
 
-const maxEventBytes = 2 << 20
+const (
+	maxEventBytes = 2 << 20
+	catalogTTL    = 5 * time.Minute
+)
+
+type modelInfo struct {
+	ID               string `json:"id"`
+	Name             string `json:"name,omitempty"`
+	ContextLimit     int    `json:"contextLimit,omitempty"`
+	SupportsThinking bool   `json:"supportsThinking,omitempty"`
+}
+
+type accountCatalog struct {
+	Plan   string      `json:"plan"`
+	Tier   string      `json:"tier"`
+	Models []modelInfo `json:"models"`
+}
+
+func (a *accountCatalog) clone() *accountCatalog {
+	if a == nil {
+		return nil
+	}
+	models := make([]modelInfo, len(a.Models))
+	copy(models, a.Models)
+	return &accountCatalog{Plan: a.Plan, Tier: a.Tier, Models: models}
+}
 
 // Upstream errors deliberately exclude response bodies, request URLs and cookies.
 type apiError struct {
@@ -39,10 +64,12 @@ type client struct {
 	base, cookie  string
 	orgLock       chan struct{}
 	org           string
+	plan          string
+	tier          string
 	guard         *accountGuard
 	conversations map[string]*conversation
-	modelIDs      []string
-	modelsAt      time.Time
+	catalog       *accountCatalog
+	catalogAt     time.Time
 }
 
 func uuid() string {
@@ -163,9 +190,52 @@ func (c *client) request(ctx context.Context, method, path string, body any, ref
 			status = 502
 		}
 		retry := c.guard.observe(status, resp.Header.Get("Retry-After"))
+		if status == 401 || status == 403 {
+			c.invalidateCatalog()
+		}
 		return nil, &apiError{Status: status, Message: fmt.Sprintf("Claude web returned HTTP %d", resp.StatusCode), RetryAfter: retry}
 	}
 	return resp, nil
+}
+
+func (c *client) invalidateCatalog() {
+	c.catalog = nil
+	c.catalogAt = time.Time{}
+}
+
+func classifyPlan(analyticsPlan, rateLimitTier, billingType, ravenType string, capabilities []string) (string, string) {
+	p := strings.ToLower(strings.TrimSpace(analyticsPlan))
+	r := strings.ToLower(strings.TrimSpace(rateLimitTier))
+	rv := strings.ToLower(strings.TrimSpace(ravenType))
+	bt := strings.TrimSpace(billingType)
+	hasCap := func(sub string) bool {
+		for _, cap := range capabilities {
+			if strings.Contains(strings.ToLower(strings.TrimSpace(cap)), sub) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case strings.Contains(p, "max") || strings.Contains(r, "max") || hasCap("claude_max"):
+		if strings.Contains(p, "20x") || strings.Contains(r, "20x") {
+			return "Claude Max (20x)", "max"
+		}
+		if strings.Contains(p, "5x") || strings.Contains(r, "5x") {
+			return "Claude Max (5x)", "max"
+		}
+		return "Claude Max", "max"
+	case strings.Contains(p, "enterprise") || strings.Contains(rv, "enterprise"):
+		return "Claude Enterprise", "enterprise"
+	case strings.Contains(p, "team") || strings.Contains(rv, "team") || hasCap("raven"):
+		return "Claude Team", "team"
+	case strings.Contains(p, "pro") || strings.Contains(r, "pro") || hasCap("claude_pro") || bt != "":
+		return "Claude Pro", "pro"
+	case strings.Contains(p, "free") || strings.Contains(r, "default_claude_ai") || hasCap("chat"):
+		return "Claude Free", "free"
+	default:
+		return "Claude Web", "unknown"
+	}
 }
 
 func (c *client) organization(ctx context.Context) (string, error) {
@@ -189,8 +259,13 @@ func (c *client) organization(ctx context.Context) (string, error) {
 	}
 	defer resp.Body.Close()
 	var orgs []struct {
-		UUID        string `json:"uuid"`
-		ActiveFlags []struct {
+		UUID                      string   `json:"uuid"`
+		AnalyticsSubscriptionPlan string   `json:"analytics_subscription_plan"`
+		RateLimitTier             string   `json:"rate_limit_tier"`
+		BillingType               string   `json:"billing_type"`
+		RavenType                 string   `json:"raven_type"`
+		Capabilities              []string `json:"capabilities"`
+		ActiveFlags               []struct {
 			Type      string `json:"type"`
 			ExpiresAt string `json:"expires_at"`
 		} `json:"active_flags"`
@@ -217,9 +292,10 @@ func (c *client) organization(ctx context.Context) (string, error) {
 	if selected < 0 {
 		return "", &apiError{Status: 502, Message: "Claude returned no usable organization"}
 	}
+	chosen := orgs[selected]
 	now := time.Now()
 	var restrictedUntil time.Time
-	for _, flag := range orgs[selected].ActiveFlags {
+	for _, flag := range chosen.ActiveFlags {
 		kind := strings.ToLower(strings.TrimSpace(flag.Type))
 		if kind == "" {
 			continue
@@ -235,6 +311,7 @@ func (c *client) organization(ctx context.Context) (string, error) {
 		}
 		if strings.Contains(kind, "banned") {
 			c.guard.observe(403, "")
+			c.invalidateCatalog()
 			return "", &apiError{Status: 403, Message: "Claude account is banned"}
 		}
 		if strings.Contains(kind, "restricted") && (restrictedUntil.IsZero() || expires.After(restrictedUntil)) {
@@ -249,32 +326,80 @@ func (c *client) organization(ctx context.Context) (string, error) {
 		retry := c.guard.observe(429, fmt.Sprintf("%d", secs))
 		return "", &apiError{Status: 429, Message: "Claude account is temporarily restricted", RetryAfter: retry}
 	}
-	c.org = orgs[selected].UUID
+	c.org = chosen.UUID
+	c.plan, c.tier = classifyPlan(chosen.AnalyticsSubscriptionPlan, chosen.RateLimitTier, chosen.BillingType, chosen.RavenType, chosen.Capabilities)
 	return c.org, nil
 }
 
-func (c *client) models(ctx context.Context) ([]string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	release, e := c.guard.begin(ctx)
+func isFreeAllowedModel(id string) bool {
+	lower := strings.ToLower(id)
+	return strings.HasPrefix(lower, "claude-sonnet-") || strings.HasPrefix(lower, "claude-haiku-")
+}
+
+func (c *client) fetchModelSelector(ctx context.Context, org string) ([]modelInfo, error) {
+	path := "/api/organizations/" + url.PathEscape(org) + "/model_selector/chat"
+	resp, e := c.request(ctx, "GET", path, nil, "/new")
 	if e != nil {
-		return nil, e
+		var api *apiError
+		if errors.As(e, &api) && (api.Status == 401 || api.Status == 403 || api.Status == 429) {
+			return nil, e
+		}
+		return nil, nil
 	}
-	defer release()
-	if len(c.modelIDs) > 0 && time.Since(c.modelsAt) < time.Minute {
-		return append([]string(nil), c.modelIDs...), nil
+	defer resp.Body.Close()
+	var payload struct {
+		Configs []struct {
+			ID     string `json:"id"`
+			Models []struct {
+				ID             string          `json:"id"`
+				Name           string          `json:"name"`
+				Section        string          `json:"section"`
+				Disabled       bool            `json:"disabled"`
+				DisabledReason json.RawMessage `json:"disabled_reason"`
+				HardLimit      int             `json:"hard_limit"`
+				Thinking       struct {
+					Type string `json:"type"`
+				} `json:"thinking"`
+			} `json:"models"`
+		} `json:"model_selector_config"`
 	}
-	select {
-	case c.orgLock <- struct{}{}:
-		c.org = ""
-		<-c.orgLock
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&payload); err != nil || len(payload.Configs) == 0 {
+		return nil, nil
 	}
-	org, e := c.organization(ctx)
-	if e != nil {
-		return nil, e
+	chosen := payload.Configs[0]
+	for _, cfg := range payload.Configs {
+		if cfg.ID == "chat" {
+			chosen = cfg
+			break
+		}
 	}
+	out := []modelInfo{}
+	seen := map[string]bool{}
+	for _, m := range chosen.Models {
+		id := strings.TrimSpace(m.ID)
+		if id == "" || seen[id] {
+			continue
+		}
+		if m.Disabled || strings.EqualFold(strings.TrimSpace(m.Section), "deprecated") {
+			continue
+		}
+		reason := strings.TrimSpace(string(m.DisabledReason))
+		if reason != "" && reason != "null" {
+			continue
+		}
+		seen[id] = true
+		thinkType := strings.ToLower(strings.TrimSpace(m.Thinking.Type))
+		out = append(out, modelInfo{
+			ID:               id,
+			Name:             strings.TrimSpace(m.Name),
+			ContextLimit:     m.HardLimit,
+			SupportsThinking: thinkType != "" && thinkType != "none",
+		})
+	}
+	return out, nil
+}
+
+func (c *client) fetchBootstrapModels(ctx context.Context, org, tier string) ([]modelInfo, error) {
 	path := "/edge-api/bootstrap/" + url.PathEscape(org) + "/app_start?statsig_hashing_algorithm=djb2&growthbook_format=sdk&cache_bust=1&include_system_prompts=false"
 	resp, e := c.request(ctx, "GET", path, nil, "/new")
 	if e != nil {
@@ -291,20 +416,79 @@ func (c *client) models(ctx context.Context) ([]string, error) {
 	if e = json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&data); e != nil {
 		return nil, &apiError{Status: 502, Message: "Invalid Claude model catalog"}
 	}
-	ids := []string{}
+	out := []modelInfo{}
 	seen := map[string]bool{}
 	for _, m := range data.Available.Models {
 		id := strings.TrimSpace(m.ID)
-		if id != "" && !seen[id] {
-			ids = append(ids, id)
-			seen[id] = true
+		if id == "" || seen[id] {
+			continue
 		}
+		if tier == "free" && !isFreeAllowedModel(id) {
+			continue
+		}
+		seen[id] = true
+		out = append(out, modelInfo{ID: id})
 	}
-	if len(ids) == 0 {
+	if len(out) == 0 {
 		return nil, &apiError{Status: 502, Message: "Claude model catalog is empty"}
 	}
-	c.modelIDs = append([]string(nil), ids...)
-	c.modelsAt = time.Now()
+	return out, nil
+}
+
+func (c *client) accountCatalog(ctx context.Context, fresh bool) (*accountCatalog, error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	release, e := c.guard.begin(ctx)
+	if e != nil {
+		return nil, e
+	}
+	defer release()
+	if !fresh && c.catalog != nil && time.Since(c.catalogAt) < catalogTTL {
+		return c.catalog.clone(), nil
+	}
+	select {
+	case c.orgLock <- struct{}{}:
+		c.org = ""
+		<-c.orgLock
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	org, e := c.organization(ctx)
+	if e != nil {
+		return nil, e
+	}
+	models, e := c.fetchModelSelector(ctx, org)
+	if e != nil {
+		return nil, e
+	}
+	if len(models) == 0 {
+		models, e = c.fetchBootstrapModels(ctx, org, c.tier)
+		if e != nil {
+			return nil, e
+		}
+	}
+	plan := c.plan
+	if plan == "" {
+		plan = "Claude Web"
+	}
+	tier := c.tier
+	if tier == "" {
+		tier = "unknown"
+	}
+	c.catalog = &accountCatalog{Plan: plan, Tier: tier, Models: models}
+	c.catalogAt = time.Now()
+	return c.catalog.clone(), nil
+}
+
+func (c *client) models(ctx context.Context, fresh bool) ([]string, error) {
+	cat, err := c.accountCatalog(ctx, fresh)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, len(cat.Models))
+	for i, m := range cat.Models {
+		ids[i] = m.ID
+	}
 	return ids, nil
 }
 
@@ -426,6 +610,14 @@ func (c *client) complete(ctx context.Context, p completion, head func(), emit f
 				Type      string `json:"type"`
 				ErrorType string `json:"error_type"`
 			} `json:"error"`
+			MessageLimit *struct {
+				Type    string `json:"type"`
+				Windows map[string]struct {
+					Status      string  `json:"status"`
+					ResetsAt    int64   `json:"resets_at"`
+					Utilization float64 `json:"utilization"`
+				} `json:"windows"`
+			} `json:"message_limit"`
 		}
 		_ = json.Unmarshal(raw, &event)
 		if event.Type == "error" {
@@ -443,6 +635,15 @@ func (c *client) complete(ctx context.Context, p completion, head func(), emit f
 				status = 403
 			}
 			return &apiError{Status: status, Message: "Claude stream reported an upstream error", RetryAfter: c.guard.observe(status, "")}
+		}
+		if event.Type == "message_limit" && event.MessageLimit != nil {
+			if w5h, ok := event.MessageLimit.Windows["5h"]; ok {
+				if strings.EqualFold(w5h.Status, "rejected") || w5h.Utilization >= 1.0 {
+					if secs := w5h.ResetsAt - time.Now().Unix(); secs > 0 {
+						c.guard.observe(429, fmt.Sprintf("%d", secs))
+					}
+				}
+			}
 		}
 		return emit(raw)
 	})

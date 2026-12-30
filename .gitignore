@@ -3,3 +3,5 @@
 /*.tgz
 /backend/claudeweb-backend
 /Cookies
+/bin/claudeweb-*
+/bin/checksums.json

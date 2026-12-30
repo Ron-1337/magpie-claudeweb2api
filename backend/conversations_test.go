@@ -46,8 +46,10 @@ func TestConversationReuseParentsBranchesAndShutdown(t *testing.T) {
 			bodies = append(bodies, body)
 			mu.Unlock()
 			fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
-		default:
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/chat_conversations"):
 			fmt.Fprintf(w, `{"uuid":"conv-%d"}`, creates.Add(1))
+		default:
+			w.WriteHeader(404)
 		}
 	}))
 	defer server.Close()
@@ -120,11 +122,11 @@ func TestAccountRestrictionStopsRepeatedUpstreamRequests(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer closeClients([]*client{c})
-			_, err = c.models(context.Background())
+			_, err = c.models(context.Background(), false)
 			if err == nil || publicError(err).Status != status {
 				t.Fatalf("unexpected initial failure: %v", err)
 			}
-			_, err = c.models(context.Background())
+			_, err = c.models(context.Background(), false)
 			if err == nil || publicError(err).Status != status {
 				t.Fatalf("restriction lost: %v", err)
 			}
@@ -260,8 +262,10 @@ func TestModelCacheAndStreamRestriction(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/completion"):
 			streams.Add(1)
 			fmt.Fprint(w, "data: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}\n\n")
-		default:
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/chat_conversations"):
 			fmt.Fprintf(w, `{"uuid":"conv-%d"}`, creates.Add(1))
+		default:
+			w.WriteHeader(404)
 		}
 	}))
 	defer server.Close()
@@ -270,12 +274,12 @@ func TestModelCacheAndStreamRestriction(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeClients([]*client{c})
-	ids, err := c.models(context.Background())
+	ids, err := c.models(context.Background(), false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ids[0] = "mutated"
-	ids, err = c.models(context.Background())
+	ids, err = c.models(context.Background(), false)
 	if err != nil || ids[0] != "model" || bootstrap.Load() != 1 {
 		t.Fatal("model cache missed or shared mutable data", ids, err)
 	}

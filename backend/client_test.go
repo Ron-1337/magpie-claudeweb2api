@@ -81,7 +81,7 @@ func TestCancelledOrganizationWaitDoesNotBlock(t *testing.T) {
 	secondCtx, stop := context.WithCancel(context.Background())
 	stop()
 	second := make(chan error, 1)
-	go func() { _, err := c.models(secondCtx); second <- err }()
+	go func() { _, err := c.models(secondCtx, false); second <- err }()
 	select {
 	case err := <-second:
 		if !errors.Is(err, context.Canceled) {
@@ -202,7 +202,7 @@ func TestClientLifecycleIsolationAndErrors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ids, err := c.models(context.Background())
+		ids, err := c.models(context.Background(), false)
 		if err != nil || len(ids) != 1 || ids[0] != "new-model" {
 			t.Fatalf("models=%v err=%v", ids, err)
 		}
@@ -224,7 +224,7 @@ func TestClientLifecycleIsolationAndErrors(t *testing.T) {
 	}
 	for _, key := range []string{"expired", "limited"} {
 		c, _ := newClient(server.URL, "", credentials{Key: key})
-		_, err := c.models(context.Background())
+		_, err := c.models(context.Background(), false)
 		var api *apiError
 		if !errors.As(err, &api) || strings.Contains(err.Error(), "secret-cookie") {
 			t.Fatalf("unsafe error: %v", err)
@@ -363,5 +363,137 @@ func TestActiveFlagsAndTemporaryConversation(t *testing.T) {
 	}
 	if !strings.HasSuffix(createReferer, "/new?incognito") {
 		t.Fatalf("expected /new?incognito referer, got %q", createReferer)
+	}
+}
+
+func TestPlanClassification(t *testing.T) {
+	cases := []struct {
+		name, analytics, rateTier, billing, raven string
+		caps                                      []string
+		wantPlan, wantTier                        string
+	}{
+		{"free-explicit", "claude_free", "default_claude_ai", "", "", []string{"chat"}, "Claude Free", "free"},
+		{"pro-explicit", "claude_pro", "default_claude_pro", "stripe_subscription", "", []string{"chat", "claude_pro"}, "Claude Pro", "pro"},
+		{"max-5x", "claude_max", "default_claude_max_5x", "stripe_subscription", "", []string{"chat", "claude_max"}, "Claude Max (5x)", "max"},
+		{"max-20x", "claude_max_20x", "default_claude_max_20x", "stripe_subscription", "", []string{"chat", "claude_max"}, "Claude Max (20x)", "max"},
+		{"team", "claude_team", "", "stripe_subscription", "team", []string{"chat", "raven"}, "Claude Team", "team"},
+		{"enterprise", "claude_enterprise", "", "invoice", "enterprise", []string{"chat", "raven"}, "Claude Enterprise", "enterprise"},
+		{"cap-fallback-pro", "", "", "", "", []string{"chat", "claude_pro"}, "Claude Pro", "pro"},
+		{"cap-fallback-free", "", "", "", "", []string{"chat"}, "Claude Free", "free"},
+		{"empty-unknown", "", "", "", "", nil, "Claude Web", "unknown"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, tier := classifyPlan(tc.analytics, tc.rateTier, tc.billing, tc.raven, tc.caps)
+			if plan != tc.wantPlan || tier != tc.wantTier {
+				t.Fatalf("got (%q, %q), want (%q, %q)", plan, tier, tc.wantPlan, tc.wantTier)
+			}
+		})
+	}
+}
+
+func TestModelSelectorFiltersUnavailableModelsAndFallback(t *testing.T) {
+	var selectorHits, bootstrapHits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cookie := r.Header.Get("Cookie")
+		switch {
+		case r.URL.Path == "/api/organizations":
+			if strings.Contains(cookie, "sessionKey=pro-acc") {
+				fmt.Fprint(w, `[{"uuid":"org-pro","analytics_subscription_plan":"claude_pro","capabilities":["chat","claude_pro"]}]`)
+				return
+			}
+			fmt.Fprint(w, `[{"uuid":"org-free","analytics_subscription_plan":"claude_free","capabilities":["chat"]}]`)
+		case r.URL.Path == "/api/organizations/org-free/model_selector/chat":
+			selectorHits.Add(1)
+			fmt.Fprint(w, `{
+				"model_selector_config": [{
+					"id": "chat",
+					"models": [
+						{"id":"claude-fable-5-2","name":"Fable 5.2","section":"main","disabled":true,"disabled_reason":{"type":"upgrade_required","required_plan":"pro"}},
+						{"id":"claude-opus-5-6","name":"Opus 5.6","section":"main","disabled":true,"disabled_reason":{"type":"upgrade_required","required_plan":"pro"}},
+						{"id":"claude-sonnet-5-6","name":"Sonnet 5.6","section":"main","hard_limit":950000,"thinking":{"type":"effort_and_mode"}},
+						{"id":"claude-haiku-5-5","name":"Haiku 5.5","section":"main","hard_limit":950000,"thinking":{"type":"effort_and_mode"}},
+						{"id":"claude-sonnet-5-5","name":"Sonnet 5.5","section":"overflow"},
+						{"id":"claude-opus-4-5-20251101","name":"Opus 4.5","section":"deprecated","disabled":true}
+					]
+				}]
+			}`)
+		case r.URL.Path == "/api/organizations/org-pro/model_selector/chat":
+			// Simulate 404 to test bootstrap fallback on Pro vs Free
+			w.WriteHeader(404)
+		case strings.HasPrefix(r.URL.Path, "/edge-api/bootstrap/org-pro/"):
+			bootstrapHits.Add(1)
+			fmt.Fprint(w, `{"claude_ai_available_models":{"models":[{"model_id":"claude-opus-5-6"},{"model_id":"claude-sonnet-5-6"}]}}`)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+
+	// Free account using model_selector/chat
+	cFree, _ := newClient(server.URL, "", credentials{Key: "free-acc"})
+	defer cFree.http.CloseIdleConnections()
+	cat, err := cFree.accountCatalog(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cat.Plan != "Claude Free" || cat.Tier != "free" {
+		t.Fatalf("unexpected free plan: %+v", cat)
+	}
+	if len(cat.Models) != 3 || cat.Models[0].ID != "claude-sonnet-5-6" || cat.Models[0].Name != "Sonnet 5.6" || !cat.Models[0].SupportsThinking {
+		t.Fatalf("unexpected free usable models: %+v", cat.Models)
+	}
+	// Cached call must not re-hit upstream.
+	if _, err := cFree.accountCatalog(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if selectorHits.Load() != 1 {
+		t.Fatalf("expected catalog cache hit, selectorHits=%d", selectorHits.Load())
+	}
+	// fresh: true bypasses 5m cache.
+	if _, err := cFree.accountCatalog(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if selectorHits.Load() != 2 {
+		t.Fatalf("expected fresh bypass, selectorHits=%d", selectorHits.Load())
+	}
+
+	// Pro account falling back to bootstrap keeps Opus
+	cPro, _ := newClient(server.URL, "", credentials{Key: "pro-acc"})
+	defer cPro.http.CloseIdleConnections()
+	proCat, err := cPro.accountCatalog(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proCat.Plan != "Claude Pro" || len(proCat.Models) != 2 || bootstrapHits.Load() != 1 {
+		t.Fatalf("unexpected pro fallback catalog: %+v hits=%d", proCat, bootstrapHits.Load())
+	}
+}
+
+func TestMessageLimitRejectedTriggersCooldown(t *testing.T) {
+	resetAt := time.Now().Add(20 * time.Minute).Unix()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/organizations":
+			fmt.Fprint(w, `[{"uuid":"org","analytics_subscription_plan":"claude_free","capabilities":["chat"]}]`)
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/chat_conversations"):
+			fmt.Fprint(w, `{"uuid":"conv-1"}`)
+		case r.Method == "DELETE":
+			w.WriteHeader(204)
+		case strings.HasSuffix(r.URL.Path, "/completion"):
+			fmt.Fprintf(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"last\"}}\n\nevent: message_limit\ndata: {\"type\":\"message_limit\",\"message_limit\":{\"type\":\"rejected\",\"windows\":{\"5h\":{\"status\":\"rejected\",\"resets_at\":%d,\"utilization\":1.0}}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n", resetAt)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+
+	c, _ := newClient(server.URL, "", credentials{Key: "free-exhausted"})
+	defer c.http.CloseIdleConnections()
+	if err := c.complete(context.Background(), completion{Model: "claude-sonnet-5-6", Prompt: "hi", Thinking: "off", Effort: "medium"}, func() {}, func(json.RawMessage) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.guard.restriction(); err == nil || publicError(err).Status != 429 {
+		t.Fatalf("expected 429 cooldown after rejected message_limit, got %v", err)
 	}
 }

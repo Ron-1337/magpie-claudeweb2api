@@ -1,0 +1,72 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and upload (defaults to current ref name)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run Go tests
+        working-directory: backend
+        run: go test -race -v ./...
+
+      - name: Build all six platform backends
+        run: npm run build:all
+
+      - name: Run Node tests
+        run: npm test
+
+      - name: Verify release artifacts
+        run: npm run check -- --release
+
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if [[ ! "$TAG" =~ ^v ]]; then
+            echo "Ref '$TAG' is not a v* tag; skipping release upload."
+            exit 0
+          fi
+          ASSETS=(
+            bin/checksums.json
+            bin/claudeweb-darwin-arm64
+            bin/claudeweb-darwin-x64
+            bin/claudeweb-linux-arm64
+            bin/claudeweb-linux-x64
+            bin/claudeweb-win32-arm64.exe
+            bin/claudeweb-win32-x64.exe
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "$TAG" \
+              --generate-notes
+          fi

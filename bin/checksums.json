@@ -1,8 +1,0 @@
-{
-  "claudeweb-darwin-arm64": "0e8140ad3be8c2b43e1a16a6e7b0d69e0c5c90e1c685977006b3fcccb5c6e629",
-  "claudeweb-darwin-x64": "3ff619d30177d87078d3f43aeac594eafcd061212f389d91c46ceb28054b7559",
-  "claudeweb-linux-arm64": "3f581bbed9c646a963bf8bcd8693d02dbe221b8a6afb22b77441c09d14275551",
-  "claudeweb-linux-x64": "cd1b76580a45281217c0651e1524a6a270c570e504aac855a60c4acea5e0f092",
-  "claudeweb-win32-arm64.exe": "40e1eaa6a1ff3238bcddae0b57c8fb7831f79637f7c7d6fae75d6da383f496b0",
-  "claudeweb-win32-x64.exe": "c0c35925d5d4d5001d3849a56da55d2493d39d8d5c7647296d548f0c86c30f15"
-}
