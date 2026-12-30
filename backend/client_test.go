@@ -297,3 +297,71 @@ func TestOwnerEOFStopsRequestsAndCleansConversation(t *testing.T) {
 		t.Fatal("credential leaked into RPC output")
 	}
 }
+
+func TestActiveFlagsAndTemporaryConversation(t *testing.T) {
+	future := time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)
+	past := time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339)
+	var createPayload map[string]any
+	var createReferer string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cookie := r.Header.Get("Cookie")
+		switch {
+		case r.URL.Path == "/api/organizations":
+			switch {
+			case strings.Contains(cookie, "sessionKey=banned-acc"):
+				fmt.Fprintf(w, `[{"uuid":"org","active_flags":[{"type":"consumer_banned","expires_at":%q}]}]`, future)
+			case strings.Contains(cookie, "sessionKey=restricted-acc"):
+				fmt.Fprintf(w, `[{"uuid":"org","active_flags":[{"type":"consumer_restricted_mode","expires_at":%q}]}]`, future)
+			case strings.Contains(cookie, "sessionKey=expired-flag-acc"):
+				fmt.Fprintf(w, `[{"uuid":"org","active_flags":[{"type":"consumer_banned","expires_at":%q}]}]`, past)
+			default:
+				fmt.Fprint(w, `[{"uuid":"org","active_flags":[]}]`)
+			}
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/chat_conversations"):
+			createReferer = r.Header.Get("Referer")
+			_ = json.NewDecoder(r.Body).Decode(&createPayload)
+			fmt.Fprint(w, `{"uuid":"temp-conv"}`)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+
+	// Banned account must fail with 403 and block subsequent requests.
+	cBanned, _ := newClient(server.URL, "", credentials{Key: "banned-acc"})
+	defer cBanned.http.CloseIdleConnections()
+	if _, err := cBanned.organization(context.Background()); err == nil {
+		t.Fatal("expected banned account error")
+	} else {
+		var api *apiError
+		if !errors.As(err, &api) || api.Status != 403 {
+			t.Fatalf("expected 403 for banned, got %v", err)
+		}
+	}
+
+	// Restricted account must fail with 429 and RetryAfter.
+	cRestricted, _ := newClient(server.URL, "", credentials{Key: "restricted-acc"})
+	defer cRestricted.http.CloseIdleConnections()
+	if _, err := cRestricted.organization(context.Background()); err == nil {
+		t.Fatal("expected restricted account error")
+	} else {
+		var api *apiError
+		if !errors.As(err, &api) || api.Status != 429 || api.RetryAfter == "" {
+			t.Fatalf("expected 429 with RetryAfter for restricted, got %v", err)
+		}
+	}
+
+	// Expired flag must be ignored and create() must pass is_temporary: true.
+	cOK, _ := newClient(server.URL, "", credentials{Key: "expired-flag-acc"})
+	defer cOK.http.CloseIdleConnections()
+	convID, err := cOK.create(context.Background())
+	if err != nil || convID != "temp-conv" {
+		t.Fatalf("expected valid conversation after expired flag, got conv=%q err=%v", convID, err)
+	}
+	if temp, ok := createPayload["is_temporary"].(bool); !ok || !temp {
+		t.Fatalf("expected is_temporary=true in create payload, got %#v", createPayload)
+	}
+	if !strings.HasSuffix(createReferer, "/new?incognito") {
+		t.Fatalf("expected /new?incognito referer, got %q", createReferer)
+	}
+}

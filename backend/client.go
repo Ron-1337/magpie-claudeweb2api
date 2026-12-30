@@ -189,7 +189,11 @@ func (c *client) organization(ctx context.Context) (string, error) {
 	}
 	defer resp.Body.Close()
 	var orgs []struct {
-		UUID string `json:"uuid"`
+		UUID        string `json:"uuid"`
+		ActiveFlags []struct {
+			Type      string `json:"type"`
+			ExpiresAt string `json:"expires_at"`
+		} `json:"active_flags"`
 	}
 	if e = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&orgs); e != nil || len(orgs) == 0 {
 		return "", &apiError{Status: 502, Message: "Claude returned no usable organization"}
@@ -197,21 +201,55 @@ func (c *client) organization(ctx context.Context) (string, error) {
 	// Match the browser's active organization only after confirming membership.
 	// A stale or foreign lastActiveOrg must never become an authenticated path.
 	hint := cookieValue(c.cookie, "lastActiveOrg")
-	for _, org := range orgs {
+	selected := -1
+	for i, org := range orgs {
 		if org.UUID == "" {
 			continue
 		}
-		if c.org == "" {
-			c.org = org.UUID
+		if selected < 0 {
+			selected = i
 		}
 		if org.UUID == hint {
-			c.org = org.UUID
+			selected = i
 			break
 		}
 	}
-	if c.org == "" {
+	if selected < 0 {
 		return "", &apiError{Status: 502, Message: "Claude returned no usable organization"}
 	}
+	now := time.Now()
+	var restrictedUntil time.Time
+	for _, flag := range orgs[selected].ActiveFlags {
+		kind := strings.ToLower(strings.TrimSpace(flag.Type))
+		if kind == "" {
+			continue
+		}
+		var expires time.Time
+		if flag.ExpiresAt != "" {
+			if parsed, err := time.Parse(time.RFC3339, flag.ExpiresAt); err == nil {
+				if !parsed.After(now) {
+					continue
+				}
+				expires = parsed
+			}
+		}
+		if strings.Contains(kind, "banned") {
+			c.guard.observe(403, "")
+			return "", &apiError{Status: 403, Message: "Claude account is banned"}
+		}
+		if strings.Contains(kind, "restricted") && (restrictedUntil.IsZero() || expires.After(restrictedUntil)) {
+			restrictedUntil = expires
+		}
+	}
+	if !restrictedUntil.IsZero() {
+		secs := int64(time.Until(restrictedUntil).Seconds())
+		if secs < 1 {
+			secs = 1
+		}
+		retry := c.guard.observe(429, fmt.Sprintf("%d", secs))
+		return "", &apiError{Status: 429, Message: "Claude account is temporarily restricted", RetryAfter: retry}
+	}
+	c.org = orgs[selected].UUID
 	return c.org, nil
 }
 
@@ -225,6 +263,13 @@ func (c *client) models(ctx context.Context) ([]string, error) {
 	defer release()
 	if len(c.modelIDs) > 0 && time.Since(c.modelsAt) < time.Minute {
 		return append([]string(nil), c.modelIDs...), nil
+	}
+	select {
+	case c.orgLock <- struct{}{}:
+		c.org = ""
+		<-c.orgLock
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 	org, e := c.organization(ctx)
 	if e != nil {
@@ -268,7 +313,7 @@ func (c *client) create(ctx context.Context) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	resp, e := c.request(ctx, "POST", "/api/organizations/"+url.PathEscape(org)+"/chat_conversations", map[string]any{"name": "", "organization_uuid": org}, "/new")
+	resp, e := c.request(ctx, "POST", "/api/organizations/"+url.PathEscape(org)+"/chat_conversations", map[string]any{"name": "", "organization_uuid": org, "is_temporary": true}, "/new?incognito")
 	if e != nil {
 		return "", e
 	}

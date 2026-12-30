@@ -248,6 +248,9 @@ export async function* translate(source, p) {
       if (!['end_turn', 'max_tokens', 'refusal'].includes(event.delta.stop_reason)) throw new BackendError('Unsupported Claude stop reason');
       upstreamReason = event.delta.stop_reason;
     }
+    if (event.type === 'message_limit' && object(event.message_limit)) {
+      p.onMessageLimit?.(event.message_limit);
+    }
     if (event.type === 'message_stop') { stopped = true; break; }
   }
   if (!stopped && !limited && !matcher.matched) throw new BackendError('Claude stream ended before message_stop');

@@ -32,6 +32,80 @@ export default {
     // Track per-account probe slots so manual refreshes bypass the Go backend's 60s model cache
     // while sharing the same sessionKey guard and sending an identical trimmed Cookie upstream.
     const probeSlots = new Map();
+    // Keep each account's latest passively captured message_limit windows (5h / 7d) in memory.
+    const quotaSnapshots = new Map();
+    const parseResetMs = value => {
+      if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value < 1e11 ? value * 1000 : value;
+      if (typeof value === 'string' && value.trim()) {
+        const ms = Date.parse(value);
+        if (Number.isFinite(ms)) return ms;
+      }
+      return null;
+    };
+    const parseMessageLimit = limit => {
+      if (!limit || typeof limit !== 'object') return null;
+      const windows = {};
+      if (limit.windows && typeof limit.windows === 'object') {
+        for (const [key, entry] of Object.entries(limit.windows)) {
+          if (!entry || typeof entry !== 'object') continue;
+          const used = typeof entry.utilization === 'number' && Number.isFinite(entry.utilization)
+            ? Math.max(0, Math.round(entry.utilization * 1000) / 10)
+            : null;
+          const resetsAt = parseResetMs(entry.resets_at ?? entry.resetsAt);
+          if (used === null && resetsAt === null) continue;
+          windows[key] = {
+            status: typeof entry.status === 'string' ? entry.status : '',
+            used,
+            resetsAt,
+          };
+        }
+      }
+      if (!windows['5h'] && limit.resolved?.limit && typeof limit.resolved.limit === 'object') {
+        const resolved = limit.resolved.limit;
+        const used = typeof resolved.percent === 'number' && Number.isFinite(resolved.percent)
+          ? Math.max(0, Math.round(resolved.percent * 10) / 10)
+          : null;
+        const resetsAt = parseResetMs(resolved.resets_at ?? resolved.resetsAt);
+        if (used !== null || resetsAt !== null) {
+          windows['5h'] = {
+            status: typeof limit.type === 'string' ? limit.type : '',
+            used,
+            resetsAt,
+          };
+        }
+      }
+      if (!Object.keys(windows).length) return null;
+      return { type: typeof limit.type === 'string' ? limit.type : '', windows, capturedAt: Date.now() };
+    };
+    const recordQuota = (owner, limit) => {
+      const parsed = parseMessageLimit(limit);
+      if (!parsed) return;
+      if (quotaSnapshots.has(owner)) quotaSnapshots.delete(owner);
+      quotaSnapshots.set(owner, parsed);
+      while (quotaSnapshots.size > 256) {
+        const oldest = quotaSnapshots.keys().next().value;
+        quotaSnapshots.delete(oldest);
+      }
+    };
+    const buildQuotaWindows = owner => {
+      const snap = quotaSnapshots.get(owner);
+      if (!snap) return [];
+      const now = Date.now();
+      const out = [];
+      for (const [key, name, span] of [['5h', '5h', 5 * 3600], ['7d', '7d', 7 * 86400]]) {
+        const entry = snap.windows[key];
+        if (!entry) continue;
+        if (entry.resetsAt !== null && now >= entry.resetsAt) {
+          out.push({ name, used: 0, span, display: '0% (reset)' });
+          continue;
+        }
+        const win = { name, span };
+        if (entry.used !== null) win.used = entry.used;
+        if (entry.resetsAt !== null) win.resetsAt = entry.resetsAt;
+        out.push(win);
+      }
+      return out;
+    };
     const digest = value => createHash('sha256').update(value).digest('hex');
     const sessionOwner = key => {
       const cookie = key.trim();
@@ -113,6 +187,10 @@ export default {
                 const named = ['x-claudeweb-conversation', 'x-magpie-session', 'x-session-id', 'x-opencode-session', 'session_id'].map(name => headers.get(name)).find(Boolean);
                 if (!p.completion.conversation_id && named) p.completion.conversation_id = digest(named);
                 const auth = await getAuth();
+                const authOwner = typeof auth?.key === 'string' ? sessionOwner(auth.key) : '';
+                if (authOwner) {
+                  p.onMessageLimit = limit => recordQuota(authOwner, limit);
+                }
                 const cmd = command('complete', auth, { completion: p.completion });
                 const id = p.completion.conversation_id;
                 let backendId = id;
@@ -179,11 +257,16 @@ export default {
           if (auth?.type !== 'api' || typeof auth.key !== 'string' || !auth.key.trim()) {
             return { plan: 'Claude Web', error: 'Sign in with a Claude sessionKey or Cookie', signIn: 'expired' };
           }
+          const owner = sessionOwner(auth.key);
+          const quotaWindows = buildQuotaWindows(owner);
           try {
             const ids = await probeModels(auth, { fresh: true, signal });
             return {
               plan: 'Claude Web',
-              windows: [{ name: 'Credential', aside: true, display: `Valid (${ids.length} models)` }],
+              windows: [
+                ...quotaWindows,
+                { name: 'Credential', aside: true, display: `Valid (${ids.length} models)` },
+              ],
               signIn: 'renewed',
             };
           } catch (error) {
@@ -200,12 +283,14 @@ export default {
               const wait = error.retryAfter ? ` (retry after ${error.retryAfter}s)` : '';
               return {
                 plan: 'Claude Web',
+                ...(quotaWindows.length ? { windows: quotaWindows } : {}),
                 error: `Claude account is rate limited (HTTP 429)${wait}`,
                 signIn: 'kept',
               };
             }
             return {
               plan: 'Claude Web',
+              ...(quotaWindows.length ? { windows: quotaWindows } : {}),
               error: error instanceof BackendError ? error.message : 'Credential check failed',
               signIn: 'kept',
             };

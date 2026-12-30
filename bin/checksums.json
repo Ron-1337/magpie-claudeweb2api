@@ -1,8 +1,8 @@
 {
-  "claudeweb-darwin-arm64": "2759a042fd12a4d2a96bc47f9c73bf21b51fcd6a23622761f5cc8f3118cce21e",
-  "claudeweb-darwin-x64": "26bea8ab0c1dd509a026bcf765cfae95ff22895bd3b8d95e7c4587c759f6e7c1",
-  "claudeweb-linux-arm64": "9b6b8e051bd68d0026439b31924646f0f8e25a4f1a14e018e84d6ba299def75c",
-  "claudeweb-linux-x64": "b4a905128c35c599841ca4501b4c810bb63639491812cc29bc7c7ac1f741ef7d",
-  "claudeweb-win32-arm64.exe": "7ae379996cfbdce6c0c093e005f5a8b059fa5f091c0f9d8b689e87c7c36f5606",
-  "claudeweb-win32-x64.exe": "31c488fc94855ca93fb397a469c0ea88861ff1b01e681c15ac93b273a931f1bc"
+  "claudeweb-darwin-arm64": "0e8140ad3be8c2b43e1a16a6e7b0d69e0c5c90e1c685977006b3fcccb5c6e629",
+  "claudeweb-darwin-x64": "3ff619d30177d87078d3f43aeac594eafcd061212f389d91c46ceb28054b7559",
+  "claudeweb-linux-arm64": "3f581bbed9c646a963bf8bcd8693d02dbe221b8a6afb22b77441c09d14275551",
+  "claudeweb-linux-x64": "cd1b76580a45281217c0651e1524a6a270c570e504aac855a60c4acea5e0f092",
+  "claudeweb-win32-arm64.exe": "40e1eaa6a1ff3238bcddae0b57c8fb7831f79637f7c7d6fae75d6da383f496b0",
+  "claudeweb-win32-x64.exe": "c0c35925d5d4d5001d3849a56da55d2493d39d8d5c7647296d548f0c86c30f15"
 }
