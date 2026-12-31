@@ -12,7 +12,8 @@
 
 ## 当前状态
 
-当前版本 **0.2.0**（个人维护分支 `Ron-1337/magpie-claudeweb2api`），在原版基础上新增了：
+当前版本 **0.2.1**（个人维护分支 `Ron-1337/magpie-claudeweb2api`），在原版基础上新增了：
+- **邮箱自动命名与账号去重**：登录时实时校验 Cookie 并读取 Claude 账号邮箱与套餐，Magpie 账号列表直接显示邮箱（替代默认 `API Key xxxx`），同邮箱重新登录自动覆盖去重；
 - **去二进制化分发**：Git 仓库不再提交 6 个平台大体积二进制，改为 GitHub Actions 在打 `v*` 标签时自动编译并发布到对应 Release，插件首次启动时仅按当前系统架构下载单个二进制并做 SHA-256 校验；
 - **账号套餐自动识别**：解析 `/api/organizations` 自动区分 `Claude Free` / `Claude Pro` / `Claude Max (5x/20x)` / `Claude Team` / `Claude Enterprise`；
 - **可用模型精准过滤**：优先读取 `/api/organizations/{org}/model_selector/chat`，自动剔除 `disabled` / `upgrade_required` / `deprecated` 模型，仅返回当前账号真正可用的模型；

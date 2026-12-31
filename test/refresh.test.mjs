@@ -148,7 +148,18 @@ test('passive message_limit capture populates 5h/7d windows and active_flags rep
   const server = http.createServer((req, res) => {
     const cookie = req.headers.cookie ?? '';
     const session = cookie.match(/sessionKey=([^;\s]+)/)?.[1] ?? '';
+    if (req.url === '/api/account') {
+      if (session === 'acc-free') return res.end('{"email_address":"free.user@example.com"}');
+      if (session === 'acc-pro') return res.end('{"email_address":"pro.user@example.com"}');
+      if (session === 'acc-invalid') { res.writeHead(401); return res.end('unauthorized'); }
+      res.writeHead(404);
+      return res.end();
+    }
     if (req.url === '/api/organizations') {
+      if (session === 'acc-invalid') {
+        res.writeHead(401);
+        return res.end('unauthorized');
+      }
       if (session === 'acc-banned') {
         return res.end(JSON.stringify([{ uuid: 'org', active_flags: [{ type: 'consumer_banned', expires_at: futureISO }] }]));
       }
@@ -242,6 +253,23 @@ test('passive message_limit capture populates 5h/7d windows and active_flags rep
 
   await rpc('load', { origin: `http://127.0.0.1:${server.address().port}`, proxy: 'direct', persistUsageCache: false });
 
+  const methods = await rpc('methods', {});
+  assert.equal(methods.length, 1);
+  assert.equal(methods[0].type, 'api');
+  assert.equal(methods[0].hasAuthorize, true);
+  assert.equal(methods[0].prompts.some(p => p.type === 'password' && p.key === 'cookie'), true);
+
+  // Sign-in via authorize resolves email & plan into metadata so Magpie names the account by email.
+  const freeSignIn = await rpc('authorize', { inputs: { cookie: 'acc-free' }, proxy: 'direct' });
+  assert.deepEqual(freeSignIn, {
+    type: 'success',
+    key: 'acc-free',
+    metadata: { email: 'free.user@example.com', plan: 'Claude Free' },
+  });
+  const badSignIn = await rpc('authorize', { inputs: { cookie: 'acc-invalid' }, proxy: 'direct' });
+  assert.equal(badSignIn.type, 'failed');
+  assert.match(badSignIn.error, /401/);
+
   const freeAuth = { type: 'api', key: 'acc-free' };
   const freeModels = await rpc('models', { auth: freeAuth, proxy: 'direct', refresh: false });
   assert.equal(freeModels.ok, true);
@@ -264,6 +292,7 @@ test('passive message_limit capture populates 5h/7d windows and active_flags rep
 
   const usage = await rpc('usage', { auth: freeAuth, proxy: 'direct' });
   assert.equal(usage.plan, 'Claude Free');
+  assert.equal(usage.user, 'free.user@example.com');
   assert.equal(usage.signIn, 'renewed');
   assert.equal(usage.windows.length, 3);
   assert.deepEqual(usage.windows[0], { name: '5h', span: 18000, used: 4, resetsAt: future5h * 1000 });

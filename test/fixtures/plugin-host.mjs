@@ -32,6 +32,16 @@ process.on('message', async ({ id, action, value }) => {
       auth = value.auth;
       options.proxy = value.proxy;
       result = await hooks.auth.usage(async () => auth, {});
+    } else if (action === 'methods') {
+      result = hooks.auth.methods.map(m => ({
+        type: m.type,
+        label: m.label,
+        hasAuthorize: typeof m.authorize === 'function',
+        prompts: (m.prompts ?? []).map(p => ({ type: p.type, key: p.key, message: p.message })),
+      }));
+    } else if (action === 'authorize') {
+      options.proxy = value.proxy;
+      result = await hooks.auth.methods[value.index ?? 0].authorize(value.inputs ?? {}, {});
     } else throw new Error(`Unknown test action: ${action}`);
     process.send({ id, result });
   } catch (error) {

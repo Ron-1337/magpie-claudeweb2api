@@ -497,3 +497,46 @@ func TestMessageLimitRejectedTriggersCooldown(t *testing.T) {
 		t.Fatalf("expected 429 cooldown after rejected message_limit, got %v", err)
 	}
 }
+
+func TestAccountEmailFromAccountAPIAndOrgFallback(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cookie := r.Header.Get("Cookie")
+		switch {
+		case r.URL.Path == "/api/organizations":
+			if strings.Contains(cookie, "sessionKey=fallback-org") {
+				fmt.Fprint(w, `[{"uuid":"org-fb","name":"bob@example.com's Organization","analytics_subscription_plan":"claude_free","capabilities":["chat"]}]`)
+				return
+			}
+			fmt.Fprint(w, `[{"uuid":"org-api","name":"Personal Workspace","analytics_subscription_plan":"claude_free","capabilities":["chat"]}]`)
+		case r.URL.Path == "/api/account":
+			if strings.Contains(cookie, "sessionKey=fallback-org") {
+				w.WriteHeader(404)
+				return
+			}
+			fmt.Fprint(w, `{"uuid":"user-1","email_address":"alice@example.com"}`)
+		case strings.HasSuffix(r.URL.Path, "/model_selector/chat"):
+			fmt.Fprint(w, `{"model_selector_config":[{"id":"chat","models":[{"id":"claude-sonnet-5-6","name":"Sonnet 5.6"}]}]}`)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+
+	cAPI, _ := newClient(server.URL, "", credentials{Key: "api-email"})
+	defer cAPI.http.CloseIdleConnections()
+	catAPI, err := cAPI.accountCatalog(context.Background(), false)
+	if err != nil || catAPI.Email != "alice@example.com" {
+		t.Fatalf("expected alice@example.com from /api/account, got cat=%+v err=%v", catAPI, err)
+	}
+
+	cFB, _ := newClient(server.URL, "", credentials{Key: "fallback-org"})
+	defer cFB.http.CloseIdleConnections()
+	catFB, err := cFB.accountCatalog(context.Background(), false)
+	if err != nil || catFB.Email != "bob@example.com" {
+		t.Fatalf("expected bob@example.com from org name fallback, got cat=%+v err=%v", catFB, err)
+	}
+
+	if got := extractEmailFromOrgName("Team Workspace"); got != "" {
+		t.Fatalf("expected empty email for non-email org name, got %q", got)
+	}
+}

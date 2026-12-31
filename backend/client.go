@@ -33,6 +33,7 @@ type modelInfo struct {
 }
 
 type accountCatalog struct {
+	Email  string      `json:"email,omitempty"`
 	Plan   string      `json:"plan"`
 	Tier   string      `json:"tier"`
 	Models []modelInfo `json:"models"`
@@ -44,7 +45,7 @@ func (a *accountCatalog) clone() *accountCatalog {
 	}
 	models := make([]modelInfo, len(a.Models))
 	copy(models, a.Models)
-	return &accountCatalog{Plan: a.Plan, Tier: a.Tier, Models: models}
+	return &accountCatalog{Email: a.Email, Plan: a.Plan, Tier: a.Tier, Models: models}
 }
 
 // Upstream errors deliberately exclude response bodies, request URLs and cookies.
@@ -64,6 +65,8 @@ type client struct {
 	base, cookie  string
 	orgLock       chan struct{}
 	org           string
+	orgName       string
+	email         string
 	plan          string
 	tier          string
 	guard         *accountGuard
@@ -260,6 +263,7 @@ func (c *client) organization(ctx context.Context) (string, error) {
 	defer resp.Body.Close()
 	var orgs []struct {
 		UUID                      string   `json:"uuid"`
+		Name                      string   `json:"name"`
 		AnalyticsSubscriptionPlan string   `json:"analytics_subscription_plan"`
 		RateLimitTier             string   `json:"rate_limit_tier"`
 		BillingType               string   `json:"billing_type"`
@@ -327,8 +331,50 @@ func (c *client) organization(ctx context.Context) (string, error) {
 		return "", &apiError{Status: 429, Message: "Claude account is temporarily restricted", RetryAfter: retry}
 	}
 	c.org = chosen.UUID
+	c.orgName = strings.TrimSpace(chosen.Name)
 	c.plan, c.tier = classifyPlan(chosen.AnalyticsSubscriptionPlan, chosen.RateLimitTier, chosen.BillingType, chosen.RavenType, chosen.Capabilities)
 	return c.org, nil
+}
+
+func extractEmailFromOrgName(name string) string {
+	s := strings.TrimSpace(name)
+	for _, suffix := range []string{"'s Organization", "’s Organization", "'s organization", "’s organization"} {
+		if strings.HasSuffix(s, suffix) {
+			s = strings.TrimSpace(strings.TrimSuffix(s, suffix))
+			break
+		}
+	}
+	if at := strings.IndexByte(s, '@'); at > 0 && at < len(s)-1 && !strings.ContainsAny(s, " \t\r\n") && strings.Contains(s[at+1:], ".") {
+		return s
+	}
+	return ""
+}
+
+func (c *client) fetchAccountEmail(ctx context.Context) (string, error) {
+	resp, e := c.request(ctx, "GET", "/api/account", nil, "/new")
+	if e != nil {
+		var api *apiError
+		if errors.As(e, &api) && (api.Status == 401 || api.Status == 403 || api.Status == 429) {
+			return "", e
+		}
+		return extractEmailFromOrgName(c.orgName), nil
+	}
+	defer resp.Body.Close()
+	var payload struct {
+		EmailAddress string `json:"email_address"`
+		Account      struct {
+			EmailAddress string `json:"email_address"`
+		} `json:"account"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&payload); err == nil {
+		if email := strings.TrimSpace(payload.EmailAddress); email != "" {
+			return email, nil
+		}
+		if email := strings.TrimSpace(payload.Account.EmailAddress); email != "" {
+			return email, nil
+		}
+	}
+	return extractEmailFromOrgName(c.orgName), nil
 }
 
 func isFreeAllowedModel(id string) bool {
@@ -457,6 +503,13 @@ func (c *client) accountCatalog(ctx context.Context, fresh bool) (*accountCatalo
 	if e != nil {
 		return nil, e
 	}
+	email, e := c.fetchAccountEmail(ctx)
+	if e != nil {
+		return nil, e
+	}
+	if email != "" {
+		c.email = email
+	}
 	models, e := c.fetchModelSelector(ctx, org)
 	if e != nil {
 		return nil, e
@@ -475,7 +528,7 @@ func (c *client) accountCatalog(ctx context.Context, fresh bool) (*accountCatalo
 	if tier == "" {
 		tier = "unknown"
 	}
-	c.catalog = &accountCatalog{Plan: plan, Tier: tier, Models: models}
+	c.catalog = &accountCatalog{Email: c.email, Plan: plan, Tier: tier, Models: models}
 	c.catalogAt = time.Now()
 	return c.catalog.clone(), nil
 }

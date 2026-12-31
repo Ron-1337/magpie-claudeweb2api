@@ -69,11 +69,12 @@ export default {
       const owner = sessionOwner(auth.key);
       try {
         const cat = await bridge.call(command('catalog', auth, { fresh: Boolean(fresh) }), signal);
+        const email = typeof cat?.email === 'string' ? cat.email.trim() : '';
         const plan = typeof cat?.plan === 'string' && cat.plan ? cat.plan : 'Claude Web';
         const tier = typeof cat?.tier === 'string' && cat.tier ? cat.tier : 'unknown';
         const models = Array.isArray(cat?.models) ? cat.models : [];
         usageStore.recordPlan(owner, plan, tier);
-        return { plan, tier, models };
+        return { email, plan, tier, models };
       } catch (error) {
         if (error instanceof BackendError && error.status === 403) error.signIn = 'expired';
         throw error;
@@ -92,7 +93,36 @@ export default {
         provider: PROVIDER,
         icon,
         maxConcurrency: 1,
-        methods: [{ type: 'api', label: 'Claude sessionKey or full Cookie', placeholder: 'sk-ant-sid… or sessionKey=…; …' }],
+        methods: [{
+          type: 'api',
+          label: 'Claude sessionKey or full Cookie',
+          prompts: [{
+            type: 'password',
+            key: 'cookie',
+            message: 'Claude sessionKey or full Cookie',
+            placeholder: 'sk-ant-sid… or sessionKey=…; …',
+            validate(value) {
+              const s = typeof value === 'string' ? value.trim() : '';
+              if (!s) return 'Provide a Claude sessionKey or full Cookie';
+              if (/[\r\n]/.test(s)) return 'Cookie must be a single line';
+              return undefined;
+            },
+          }],
+          async authorize(inputs = {}, ctx = {}) {
+            const key = typeof inputs?.cookie === 'string' ? inputs.cookie.trim() : '';
+            if (!key) return { type: 'failed', error: 'Provide a Claude sessionKey or full Cookie' };
+            if (/[\r\n]/.test(key)) return { type: 'failed', error: 'Cookie must be a single line' };
+            try {
+              const cat = await probeCatalog({ type: 'api', key }, { fresh: true, signal: ctx?.signal });
+              const metadata = {};
+              if (cat.email) metadata.email = cat.email;
+              if (cat.plan) metadata.plan = cat.plan;
+              return { type: 'success', key, metadata };
+            } catch (error) {
+              return { type: 'failed', error: error instanceof Error ? error.message : 'Claude credential verification failed' };
+            }
+          },
+        }],
         async loader(getAuth) {
           return {
             baseURL: 'https://claude-web.invalid/v1',
@@ -183,6 +213,7 @@ export default {
             const cat = await probeCatalog(auth, { fresh: true, signal });
             return {
               plan: cat.plan,
+              ...(cat.email ? { user: cat.email } : {}),
               windows: [
                 ...quotaWindows,
                 { name: 'Credential', aside: true, display: `Valid (${cat.models.length} models)` },
