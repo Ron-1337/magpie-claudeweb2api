@@ -68,6 +68,9 @@ test('stock host plugin reuses conversations, recreates on 409 or account/proxy 
   assert.equal(deleted, 0);
   assert.equal(turns[1].path, turns[0].path);
   assert.equal(turns[1].body.parent_message_uuid, turns[0].body.turn_message_uuids.assistant_message_uuid);
+  // Turn 2 sends ONLY the incremental user message, not repeated full history.
+  assert.equal(turns[1].body.prompt, 'second');
+  assert.equal(turns[1].body.prompt.includes('first'), false);
   // Duplicate turn: backend returns 409, plugin transparently creates a fresh conversation and succeeds.
   const duplicate = await ask();
   assert.equal(duplicate.status, 200);
@@ -112,4 +115,238 @@ test('stock host plugin reuses conversations, recreates on 409 or account/proxy 
     await waitDeleted(6);
     assert.equal(deleted, 6);
   }
+});
+
+test('incremental delta reuse (tools, rewind, implicit session) and dynamic effort variants work end-to-end', { timeout: 30_000 }, async t => {
+  let creates = 0;
+  const turns = [];
+  const server = http.createServer((req, res) => {
+    if (req.url === '/api/organizations') {
+      return res.end(JSON.stringify([{ uuid: 'org-1', analytics_subscription_plan: 'claude_free', capabilities: ['chat'] }]));
+    }
+    if (req.url === '/api/account') {
+      return res.end(JSON.stringify({ email_address: 'cache.user@example.com' }));
+    }
+    if (req.url === '/api/organizations/org-1/model_selector/chat') {
+      return res.end(JSON.stringify({
+        model_selector_config: [{
+          id: 'chat',
+          models: [
+            {
+              id: 'claude-sonnet-5-6',
+              name: 'Sonnet 5.6',
+              section: 'main',
+              thinking: {
+                type: 'effort_and_mode',
+                effort_options: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }, { id: 'xhigh' }, { id: 'max' }],
+                mode_options: [{ id: 'auto' }],
+              },
+            },
+          ],
+        }],
+      }));
+    }
+    if (req.method === 'DELETE') {
+      res.writeHead(204);
+      return res.end();
+    }
+    if (req.url.endsWith('/chat_conversations')) {
+      return res.end(JSON.stringify({ uuid: 'conv-' + ++creates }));
+    }
+    if (req.url.endsWith('/completion')) {
+      let body = '';
+      req.on('data', part => { body += part; });
+      req.on('end', () => {
+        const parsed = JSON.parse(body);
+        turns.push({ path: req.url, body: parsed });
+        res.setHeader('content-type', 'text/event-stream');
+        // Extract the active tool delimiter from Turn 1 to emit a tool call on the tool test.
+        const match = parsed.prompt.match(/\[MAGPIE_TOOL_([a-f0-9]+)\]/);
+        if (match && parsed.prompt.includes('READ_FILE_NOW')) {
+          const nonce = match[1];
+          const text = `Reading now [MAGPIE_TOOL_${nonce}]{"name":"Read","input":{"file_path":"a.txt"}}[/MAGPIE_TOOL_${nonce}]`;
+          res.end(`data: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text } })}\n\ndata: {"type":"message_stop"}\n\n`);
+          return;
+        }
+        res.end(`data: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'ok-' + turns.length } })}\n\ndata: {"type":"message_stop"}\n\n`);
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+
+  const host = fork(new URL('./fixtures/plugin-host.mjs', import.meta.url), [], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  let sequence = 0;
+  const pending = new Map();
+  host.on('message', ({ id, result, error }) => {
+    const task = pending.get(id);
+    if (!task) return;
+    pending.delete(id);
+    if (error) task.reject(new Error(error));
+    else task.resolve(result);
+  });
+  const fail = error => { for (const task of pending.values()) task.reject(error); pending.clear(); };
+  host.on('error', fail);
+  host.on('exit', () => fail(new Error('Test plugin host exited')));
+  const rpc = (action, value) => new Promise((resolve, reject) => {
+    const id = ++sequence;
+    pending.set(id, { resolve, reject });
+    host.send({ id, action, value }, error => { if (error) { pending.delete(id); reject(error); } });
+  });
+  const stop = async () => {
+    if (host.exitCode !== null || host.signalCode !== null) return;
+    const exited = once(host, 'exit');
+    host.send({ action: 'exit' });
+    await exited;
+  };
+  t.after(async () => {
+    await stop();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+
+  await rpc('load', { origin: `http://127.0.0.1:${server.address().port}`, proxy: 'direct', persistUsageCache: false });
+  const auth = { type: 'api', key: 'acc-cache' };
+
+  // 1. provider.models exposes reasoning=true and dynamic effort variants from model_selector/chat.
+  const listed = await rpc('models', { auth, refresh: true });
+  assert.equal(listed.ok, true);
+  assert.equal(listed.details['claude-sonnet-5-6'].capabilities.reasoning, true);
+  assert.deepEqual(Object.keys(listed.details['claude-sonnet-5-6'].variants), ['low', 'medium', 'high', 'xhigh', 'max']);
+
+  // 2. Tool-use multi-turn loop with x-magpie-effort switching (medium -> high) reuses SAME conv & sends ONLY tool_result delta!
+  const tool = { name: 'Read', input_schema: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] } };
+  const sessionHeaders = { 'x-magpie-session': 'tool-session', 'x-magpie-effort': 'medium' };
+  const turn1Res = await rpc('fetch', {
+    url: 'https://claude-web.invalid/v1/messages',
+    init: {
+      method: 'POST',
+      headers: sessionHeaders,
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-6',
+        system: 'SUPER_LONG_SYSTEM_PROMPT',
+        tools: [tool],
+        max_tokens: 200,
+        messages: [{ role: 'user', content: 'READ_FILE_NOW' }],
+      }),
+    },
+    auth,
+  });
+  assert.equal(turn1Res.status, 200);
+  const turn1Body = JSON.parse(turn1Res.body);
+  assert.equal(turn1Body.stop_reason, 'tool_use');
+  const toolUseBlock = turn1Body.content.find(b => b.type === 'tool_use');
+  assert.ok(toolUseBlock);
+  assert.equal(turns[0].body.effort, 'medium');
+  assert.equal(turns[0].body.thinking_mode, 'auto');
+  assert.match(turns[0].body.prompt, /SUPER_LONG_SYSTEM_PROMPT/);
+  assert.match(turns[0].body.prompt, /Tool definitions:/);
+
+  // Turn 2: send tool_result AND switch x-magpie-effort to 'high' -> SAME conv-1, delta only (no system/tools resend)!
+  const turn2Messages = [
+    { role: 'user', content: 'READ_FILE_NOW' },
+    { role: 'assistant', content: turn1Body.content },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseBlock.id, content: 'hello from a.txt' }] },
+  ];
+  const turn2Res = await rpc('fetch', {
+    url: 'https://claude-web.invalid/v1/messages',
+    init: {
+      method: 'POST',
+      headers: { 'x-magpie-session': 'tool-session', 'x-magpie-effort': 'high' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-6',
+        system: 'SUPER_LONG_SYSTEM_PROMPT',
+        tools: [tool],
+        max_tokens: 200,
+        messages: turn2Messages,
+      }),
+    },
+    auth,
+  });
+  assert.equal(turn2Res.status, 200);
+  assert.equal(creates, 1, 'effort switch & tool continuation must keep same conversation');
+  assert.equal(turns[1].path, turns[0].path);
+  assert.equal(turns[1].body.parent_message_uuid, turns[0].body.turn_message_uuids.assistant_message_uuid);
+  assert.equal(turns[1].body.effort, 'high');
+  assert.equal(turns[1].body.thinking_mode, 'auto');
+  assert.match(turns[1].body.prompt, /hello from a\.txt/);
+  assert.equal(turns[1].body.prompt.includes('SUPER_LONG_SYSTEM_PROMPT'), false);
+  assert.equal(turns[1].body.prompt.includes('Tool definitions:'), false);
+
+  // 3. Branch rewind: regenerate Turn 2 with a different tool_result -> STILL reuses conv-1 with parent=Turn 1 assistant!
+  const turn3Messages = [
+    { role: 'user', content: 'READ_FILE_NOW' },
+    { role: 'assistant', content: turn1Body.content },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseBlock.id, content: 'updated a.txt' }] },
+  ];
+  const turn3Res = await rpc('fetch', {
+    url: 'https://claude-web.invalid/v1/messages',
+    init: {
+      method: 'POST',
+      headers: { 'x-magpie-session': 'tool-session', 'x-magpie-effort': 'max' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-6',
+        system: 'SUPER_LONG_SYSTEM_PROMPT',
+        tools: [tool],
+        max_tokens: 200,
+        messages: turn3Messages,
+      }),
+    },
+    auth,
+  });
+  assert.equal(turn3Res.status, 200);
+  assert.equal(creates, 1, 'branch rewind must reuse existing conversation without recreating');
+  assert.equal(turns[2].path, turns[0].path);
+  assert.equal(turns[2].body.parent_message_uuid, turns[0].body.turn_message_uuids.assistant_message_uuid);
+  assert.equal(turns[2].body.effort, 'max');
+  assert.match(turns[2].body.prompt, /updated a\.txt/);
+  assert.equal(turns[2].body.prompt.includes('SUPER_LONG_SYSTEM_PROMPT'), false);
+
+  // 4. Headerless implicit session reuse: client omits ALL session headers, Turn 2 still hits conv-2 with delta!
+  const imp1 = await rpc('fetch', {
+    url: 'https://claude-web.invalid/v1/messages',
+    init: {
+      method: 'POST',
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-6',
+        system: 'IMPLICIT_SYS',
+        max_tokens: 200,
+        messages: [{ role: 'user', content: 'implicit hello' }],
+      }),
+    },
+    auth,
+  });
+  assert.equal(imp1.status, 200);
+  const imp1Text = JSON.parse(imp1.body).content[0].text;
+  assert.equal(creates, 2);
+
+  const imp2 = await rpc('fetch', {
+    url: 'https://claude-web.invalid/v1/messages',
+    init: {
+      method: 'POST',
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-6',
+        system: 'IMPLICIT_SYS',
+        max_tokens: 200,
+        messages: [
+          { role: 'user', content: 'implicit hello' },
+          { role: 'assistant', content: imp1Text },
+          { role: 'user', content: 'implicit follow-up' },
+        ],
+      }),
+    },
+    auth,
+  });
+  assert.equal(imp2.status, 200);
+  assert.equal(creates, 2, 'headerless client must reuse implicit conversation');
+  assert.equal(turns[4].path, turns[3].path);
+  assert.equal(turns[4].body.parent_message_uuid, turns[3].body.turn_message_uuids.assistant_message_uuid);
+  assert.equal(turns[4].body.prompt, 'implicit follow-up');
+  assert.equal(turns[4].body.prompt.includes('IMPLICIT_SYS'), false);
+
+  await stop();
+  assert.equal(host.exitCode, 0);
 });

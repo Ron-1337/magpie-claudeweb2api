@@ -202,7 +202,7 @@ func TestConversationCapacityAndIdleExpiry(t *testing.T) {
 	}
 	defer closeClients([]*client{c})
 	for i := 0; i < maxConversations+1; i++ {
-		if _, err := c.conversation(context.Background(), completion{ConversationID: fmt.Sprint(i), Model: "model"}); err != nil {
+		if _, _, _, err := c.conversation(context.Background(), completion{ConversationID: fmt.Sprint(i), Model: "model"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -212,7 +212,7 @@ func TestConversationCapacityAndIdleExpiry(t *testing.T) {
 	for _, state := range c.conversations {
 		state.used = time.Now().Add(-conversationTTL - time.Second)
 	}
-	if _, err := c.conversation(context.Background(), completion{ConversationID: "fresh", Model: "model"}); err != nil {
+	if _, _, _, err := c.conversation(context.Background(), completion{ConversationID: "fresh", Model: "model"}); err != nil {
 		t.Fatal(err)
 	}
 	if len(c.conversations) != 1 || deletes.Load() != maxConversations+1 {
@@ -294,5 +294,120 @@ func TestModelCacheAndStreamRestriction(t *testing.T) {
 	err = c.complete(context.Background(), p, func() {}, func(json.RawMessage) error { return nil })
 	if err == nil || creates.Load() != 1 || streams.Load() != 1 {
 		t.Fatal("restricted stream was retried", err)
+	}
+}
+
+func TestDeltaPromptReuseAndBranchRewind(t *testing.T) {
+	var creates, deletes atomic.Int32
+	var mu sync.Mutex
+	type seenTurn struct {
+		path      string
+		prompt    string
+		parent    string
+		assistant string
+	}
+	var turns []seenTurn
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/organizations":
+			fmt.Fprint(w, `[{"uuid":"org"}]`)
+		case r.Method == "DELETE":
+			deletes.Add(1)
+			w.WriteHeader(204)
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/chat_conversations"):
+			fmt.Fprintf(w, `{"uuid":"conv-%d"}`, creates.Add(1))
+		case strings.HasSuffix(r.URL.Path, "/completion"):
+			var body struct {
+				Prompt string `json:"prompt"`
+				Parent string `json:"parent_message_uuid"`
+				Turns  struct {
+					Assistant string `json:"assistant_message_uuid"`
+				} `json:"turn_message_uuids"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			turns = append(turns, seenTurn{
+				path:      r.URL.Path,
+				prompt:    body.Prompt,
+				parent:    body.Parent,
+				assistant: body.Turns.Assistant,
+			})
+			mu.Unlock()
+			fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+
+	c, err := newClient(server.URL, "", credentials{Key: "delta-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeClients([]*client{c})
+	send := func(p completion) error {
+		return c.complete(context.Background(), p, func() {}, func(json.RawMessage) error { return nil })
+	}
+
+	// Turn 1: full prompt creates conv-1.
+	if err := send(completion{
+		ConversationID: "s1", Model: "claude-sonnet-5-6", ContextKey: "ctx1", RequestKey: "rk1",
+		History: []string{"u1"}, Prompt: "[System]\nSYS\n\n[Human]\nfirst\n\n[Assistant]\n",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 2: delta prompt matches Turn 1 node -> reuses conv-1 with parent=A1 and sends ONLY delta.
+	if err := send(completion{
+		ConversationID: "s1", Model: "claude-sonnet-5-6", ContextKey: "ctx1", RequestKey: "rk2",
+		History: []string{"u1", "a1", "u2"}, Prompt: "FULL-2-SHOULD-NOT-BE-SENT",
+		DeltaPrompt: "second", BaseHistoryLength: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 3: branch rewind back to Turn 1 (regenerating Turn 2) -> reuses conv-1 with parent=A1!
+	if err := send(completion{
+		ConversationID: "s1", Model: "claude-sonnet-5-6", ContextKey: "ctx1", RequestKey: "rk3",
+		History: []string{"u1", "a1", "u2-alt"}, Prompt: "FULL-3-SHOULD-NOT-BE-SENT",
+		DeltaPrompt: "second-alt", BaseHistoryLength: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 4: BaseHistoryLength < 0 (diverged/edited assistant) -> deletes conv-1, creates conv-2 with full Prompt.
+	if err := send(completion{
+		ConversationID: "s1", Model: "claude-sonnet-5-6", ContextKey: "ctx1", RequestKey: "rk4",
+		History: []string{"u1", "a1-edited", "u2"}, Prompt: "FULL-4-REBUILT",
+		BaseHistoryLength: -1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 5: unknown conversation with DeltaPrompt -> gracefully falls back to full Prompt on conv-3!
+	if err := send(completion{
+		ConversationID: "missing-conv", Model: "claude-sonnet-5-6", ContextKey: "ctx1", RequestKey: "rk5",
+		History: []string{"u1", "a1", "u2"}, Prompt: "FULL-5-FALLBACK",
+		DeltaPrompt: "delta-5-must-not-be-used", BaseHistoryLength: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if creates.Load() != 3 || deletes.Load() != 1 {
+		t.Fatalf("creates=%d deletes=%d, want 3 and 1", creates.Load(), deletes.Load())
+	}
+	if turns[1].path != turns[0].path || turns[1].parent != turns[0].assistant || turns[1].prompt != "second" {
+		t.Fatalf("Turn 2 did not reuse delta cleanly: %+v vs %+v", turns[1], turns[0])
+	}
+	if turns[2].path != turns[0].path || turns[2].parent != turns[0].assistant || turns[2].prompt != "second-alt" {
+		t.Fatalf("Turn 3 did not rewind to Turn 1 cleanly: %+v vs %+v", turns[2], turns[0])
+	}
+	if turns[3].path == turns[0].path || turns[3].prompt != "FULL-4-REBUILT" {
+		t.Fatalf("Turn 4 did not rebuild on diverged history: %+v", turns[3])
+	}
+	if turns[4].prompt != "FULL-5-FALLBACK" {
+		t.Fatalf("Turn 5 did not fall back to full prompt when conversation missing: %+v", turns[4])
 	}
 }

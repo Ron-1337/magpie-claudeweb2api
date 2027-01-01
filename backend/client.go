@@ -28,10 +28,12 @@ const (
 )
 
 type modelInfo struct {
-	ID               string `json:"id"`
-	Name             string `json:"name,omitempty"`
-	ContextLimit     int    `json:"contextLimit,omitempty"`
-	SupportsThinking bool   `json:"supportsThinking,omitempty"`
+	ID               string   `json:"id"`
+	Name             string   `json:"name,omitempty"`
+	ContextLimit     int      `json:"contextLimit,omitempty"`
+	SupportsThinking bool     `json:"supportsThinking,omitempty"`
+	Efforts          []string `json:"efforts,omitempty"`
+	ThinkingModes    []string `json:"thinkingModes,omitempty"`
 }
 
 type accountCatalog struct {
@@ -46,7 +48,15 @@ func (a *accountCatalog) clone() *accountCatalog {
 		return nil
 	}
 	models := make([]modelInfo, len(a.Models))
-	copy(models, a.Models)
+	for i, m := range a.Models {
+		if len(m.Efforts) > 0 {
+			m.Efforts = append([]string(nil), m.Efforts...)
+		}
+		if len(m.ThinkingModes) > 0 {
+			m.ThinkingModes = append([]string(nil), m.ThinkingModes...)
+		}
+		models[i] = m
+	}
 	return &accountCatalog{Email: a.Email, Plan: a.Plan, Tier: a.Tier, Models: models}
 }
 
@@ -542,7 +552,13 @@ func (c *client) fetchModelSelector(ctx context.Context, org string) ([]modelInf
 				DisabledReason json.RawMessage `json:"disabled_reason"`
 				HardLimit      int             `json:"hard_limit"`
 				Thinking       struct {
-					Type string `json:"type"`
+					Type          string `json:"type"`
+					EffortOptions []struct {
+						ID string `json:"id"`
+					} `json:"effort_options"`
+					ModeOptions []struct {
+						ID string `json:"id"`
+					} `json:"mode_options"`
 				} `json:"thinking"`
 			} `json:"models"`
 		} `json:"model_selector_config"`
@@ -573,11 +589,34 @@ func (c *client) fetchModelSelector(ctx context.Context, org string) ([]modelInf
 		}
 		seen[id] = true
 		thinkType := strings.ToLower(strings.TrimSpace(m.Thinking.Type))
+		var efforts []string
+		effortSeen := map[string]bool{}
+		for _, opt := range m.Thinking.EffortOptions {
+			eid := strings.ToLower(strings.TrimSpace(opt.ID))
+			switch eid {
+			case "low", "medium", "high", "xhigh", "max":
+				if !effortSeen[eid] {
+					effortSeen[eid] = true
+					efforts = append(efforts, eid)
+				}
+			}
+		}
+		var modes []string
+		modeSeen := map[string]bool{}
+		for _, opt := range m.Thinking.ModeOptions {
+			mid := strings.ToLower(strings.TrimSpace(opt.ID))
+			if mid != "" && !modeSeen[mid] {
+				modeSeen[mid] = true
+				modes = append(modes, mid)
+			}
+		}
 		out = append(out, modelInfo{
 			ID:               id,
 			Name:             strings.TrimSpace(m.Name),
 			ContextLimit:     m.HardLimit,
-			SupportsThinking: thinkType != "" && thinkType != "none",
+			SupportsThinking: (thinkType != "" && thinkType != "none") || len(efforts) > 0,
+			Efforts:          efforts,
+			ThinkingModes:    modes,
 		})
 	}
 	return out, nil
@@ -723,17 +762,19 @@ func (c *client) deleteWithContext(ctx context.Context, conv string) {
 }
 
 type completion struct {
-	ConversationID string   `json:"conversation_id"`
-	History        []string `json:"history"`
-	ContextKey     string   `json:"context_key"`
-	RequestKey     string   `json:"request_key"`
-	TurnKey        string   `json:"turn_key"`
-	Model          string   `json:"model"`
-	Prompt         string   `json:"prompt"`
-	Effort         string   `json:"effort"`
-	Thinking       string   `json:"thinking"`
-	Locale         string   `json:"locale"`
-	Timezone       string   `json:"timezone"`
+	ConversationID    string   `json:"conversation_id"`
+	History           []string `json:"history"`
+	ContextKey        string   `json:"context_key"`
+	RequestKey        string   `json:"request_key"`
+	TurnKey           string   `json:"turn_key"`
+	Model             string   `json:"model"`
+	Prompt            string   `json:"prompt"`
+	DeltaPrompt       string   `json:"delta_prompt,omitempty"`
+	BaseHistoryLength int      `json:"base_history_length,omitempty"`
+	Effort            string   `json:"effort"`
+	Thinking          string   `json:"thinking"`
+	Locale            string   `json:"locale"`
+	Timezone          string   `json:"timezone"`
 }
 
 func (c *client) complete(ctx context.Context, p completion, head func(), emit func(json.RawMessage) error) error {
@@ -750,8 +791,13 @@ func (c *client) complete(ctx context.Context, p completion, head func(), emit f
 	defer release()
 	var state *conversation
 	conv := ""
+	parent := uuid()
+	promptToSend := p.Prompt
+	usedBaseLen := 0
 	if p.ConversationID != "" {
-		state, e = c.conversation(ctx, p)
+		var matchedParent string
+		var useDelta bool
+		state, matchedParent, useDelta, e = c.conversation(ctx, p)
 		if e != nil {
 			return e
 		}
@@ -762,6 +808,13 @@ func (c *client) complete(ctx context.Context, p completion, head func(), emit f
 		}
 		if state.requestKey == p.RequestKey {
 			return &apiError{Status: 409, Message: "This conversation turn already completed; send new history or use a new conversation_id"}
+		}
+		if matchedParent != "" {
+			parent = matchedParent
+		}
+		if useDelta && p.DeltaPrompt != "" {
+			promptToSend = p.DeltaPrompt
+			usedBaseLen = p.BaseHistoryLength
 		}
 	} else {
 		conv, e = c.create(ctx)
@@ -774,12 +827,9 @@ func (c *client) complete(ctx context.Context, p completion, head func(), emit f
 	if e != nil {
 		return e
 	}
-	parent, assistant := uuid(), uuid()
-	if state != nil && state.parent != "" {
-		parent = state.parent
-	}
+	assistant := uuid()
 	body := map[string]any{
-		"prompt": p.Prompt, "model": p.Model, "effort": p.Effort, "thinking_mode": p.Thinking,
+		"prompt": promptToSend, "model": p.Model, "effort": p.Effort, "thinking_mode": p.Thinking,
 		"timezone": p.Timezone, "locale": p.Locale, "parent_message_uuid": parent,
 		"turn_message_uuids": map[string]string{"human_message_uuid": uuid(), "assistant_message_uuid": assistant},
 		"tools":              []any{}, "attachments": []any{}, "files": []any{}, "sync_sources": []any{}, "rendering_mode": "messages",
@@ -861,6 +911,7 @@ func (c *client) complete(ctx context.Context, p completion, head func(), emit f
 			state.historyHash = historyHash(p.History)
 			state.requestKey = p.RequestKey
 			state.turnKey = p.TurnKey
+			state.recordNode(usedBaseLen, p.History, assistant)
 		}
 	}
 	return e

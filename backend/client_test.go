@@ -414,7 +414,7 @@ func TestModelSelectorFiltersUnavailableModelsAndFallback(t *testing.T) {
 					"models": [
 						{"id":"claude-fable-5-2","name":"Fable 5.2","section":"main","disabled":true,"disabled_reason":{"type":"upgrade_required","required_plan":"pro"}},
 						{"id":"claude-opus-5-6","name":"Opus 5.6","section":"main","disabled":true,"disabled_reason":{"type":"upgrade_required","required_plan":"pro"}},
-						{"id":"claude-sonnet-5-6","name":"Sonnet 5.6","section":"main","hard_limit":950000,"thinking":{"type":"effort_and_mode"}},
+						{"id":"claude-sonnet-5-6","name":"Sonnet 5.6","section":"main","hard_limit":950000,"thinking":{"type":"effort_and_mode","effort_options":[{"id":"low"},{"id":"medium"},{"id":"high"},{"id":"xhigh"},{"id":"max"}],"mode_options":[{"id":"auto"}]}},
 						{"id":"claude-haiku-5-5","name":"Haiku 5.5","section":"main","hard_limit":950000,"thinking":{"type":"effort_and_mode"}},
 						{"id":"claude-sonnet-5-5","name":"Sonnet 5.5","section":"overflow"},
 						{"id":"claude-opus-4-5-20251101","name":"Opus 4.5","section":"deprecated","disabled":true}
@@ -445,6 +445,9 @@ func TestModelSelectorFiltersUnavailableModelsAndFallback(t *testing.T) {
 	}
 	if len(cat.Models) != 3 || cat.Models[0].ID != "claude-sonnet-5-6" || cat.Models[0].Name != "Sonnet 5.6" || !cat.Models[0].SupportsThinking {
 		t.Fatalf("unexpected free usable models: %+v", cat.Models)
+	}
+	if strings.Join(cat.Models[0].Efforts, ",") != "low,medium,high,xhigh,max" || strings.Join(cat.Models[0].ThinkingModes, ",") != "auto" {
+		t.Fatalf("unexpected efforts/modes on model selector: %+v", cat.Models[0])
 	}
 	// Cached call must not re-hit upstream.
 	if _, err := cFree.accountCatalog(context.Background(), false); err != nil {

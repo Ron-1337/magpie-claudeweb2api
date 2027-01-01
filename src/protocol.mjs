@@ -4,11 +4,21 @@ import { checkSchema, validateInput } from './schema.mjs';
 
 const MAX_BODY = 12 * 1024 * 1024;
 const MAX_TOOL = 1024 * 1024;
+const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 const fail = message => { throw new BackendError(message, 400); };
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const charCount = text => { let count = 0; for (const char of text) count++; return count; };
 const estimate = text => Math.ceil(charCount(text) / 4);
 const digest = text => createHash('sha256').update(text).digest('hex');
+
+export function historyPrefixHash(history, length = history.length) {
+  const hash = createHash('sha256');
+  for (let i = 0; i < length; i++) {
+    hash.update(String(history[i] ?? ''));
+    hash.update('\0');
+  }
+  return hash.digest('hex');
+}
 
 function contentText(content, allowTools = true) {
   if (typeof content === 'string') return content;
@@ -26,7 +36,21 @@ function contentText(content, allowTools = true) {
   }).join('\n');
 }
 
-export function prepare(body, options = {}) {
+export function assistantHistoryHash(blocks) {
+  return digest('assistant\0' + contentText(blocks ?? [], true));
+}
+
+function normalizeEffort(value) {
+  if (typeof value !== 'string') return { level: '', disabled: false };
+  const s = value.trim().toLowerCase();
+  if (!s) return { level: '', disabled: false };
+  if (s === 'none' || s === 'off') return { level: '', disabled: true };
+  if (s === 'minimal') return { level: 'low', disabled: false };
+  if (VALID_EFFORTS.has(s)) return { level: s, disabled: false };
+  return { level: '', disabled: false, invalid: true };
+}
+
+export function prepare(body, options = {}, runtime = {}) {
   if (typeof body !== 'string' && !Buffer.isBuffer(body) && !(body instanceof Uint8Array)) fail('Expected a JSON request body');
   if (Buffer.byteLength(body) > MAX_BODY) fail('Request body is too large');
   let req;
@@ -37,6 +61,23 @@ export function prepare(body, options = {}) {
   if (!Number.isSafeInteger(req.max_tokens) || req.max_tokens < 1) fail('max_tokens must be a positive integer');
   if (req.stream !== undefined && typeof req.stream !== 'boolean') fail('stream must be a boolean');
   if (req.conversation_id !== undefined && (typeof req.conversation_id !== 'string' || !req.conversation_id.trim() || req.conversation_id.length > 256 || /[\r\n\0]/.test(req.conversation_id))) fail('conversation_id must be a nonempty string of at most 256 characters');
+
+  const bodyEffortRaw = req.output_config?.effort;
+  if (bodyEffortRaw !== undefined && (typeof bodyEffortRaw !== 'string' || !VALID_EFFORTS.has(bodyEffortRaw.trim().toLowerCase()))) {
+    fail('Unsupported effort level');
+  }
+  const headerEff = normalizeEffort(runtime?.headerEffort);
+  const compatEff = normalizeEffort(req.reasoning_effort);
+  const optionEff = normalizeEffort(options?.effort);
+  if (options?.effort !== undefined && (typeof options.effort !== 'string' || !VALID_EFFORTS.has(options.effort.trim().toLowerCase()))) {
+    fail('Unsupported effort level');
+  }
+  const explicitEffort = bodyEffortRaw !== undefined
+    ? bodyEffortRaw.trim().toLowerCase()
+    : (headerEff.level || compatEff.level || '');
+  const effortDisabled = bodyEffortRaw === undefined && (headerEff.disabled || (!headerEff.level && compatEff.disabled));
+  const effort = explicitEffort || optionEff.level || 'medium';
+
   let thinking = 'off';
   if (req.thinking !== undefined) {
     if (!object(req.thinking) || !['disabled', 'enabled', 'adaptive'].includes(req.thinking.type)) fail('Unsupported thinking configuration');
@@ -44,7 +85,12 @@ export function prepare(body, options = {}) {
     // Magpie's reasoning selector emits API thinking settings; web budgets
     // are automatic and its signed thinking blocks are not exposed here.
     if (req.thinking.type !== 'disabled') thinking = 'auto';
+  } else if (!effortDisabled && (explicitEffort || optionEff.level)) {
+    // Explicit effort (via output_config.effort, x-magpie-effort, reasoning_effort,
+    // or plugin options.effort) enables Claude web adaptive thinking so effort takes effect.
+    thinking = 'auto';
   }
+
   const sequences = req.stop_sequences === undefined ? [] : req.stop_sequences;
   if (!Array.isArray(sequences) || sequences.length > 64 || sequences.some(s => typeof s !== 'string' || !s.length || s.length > 8192)) fail('stop_sequences must contain at most 64 nonempty strings of at most 8192 characters');
   const tools = req.tools ?? [];
@@ -57,28 +103,79 @@ export function prepare(body, options = {}) {
   if (choice.type === 'tool' && !tools.some(t => t.name === choice.name)) fail('tool_choice names an undefined tool');
   if (['tool', 'any'].includes(choice.type) && !tools.length) fail('tool_choice requires tools');
   const active = choice.type === 'none' ? [] : tools;
-  const nonce = randomUUID().replaceAll('-', '');
-  const start = `[MAGPIE_TOOL_${nonce}]`, end = `[/MAGPIE_TOOL_${nonce}]`;
-  const parts = [];
+  const systemText = req.system !== undefined ? contentText(req.system, false) : undefined;
+  const normalizedMessages = [];
   const history = [];
-  if (req.system !== undefined) parts.push('[System]\n' + contentText(req.system, false));
   for (const m of req.messages) {
     if (!object(m) || !['user', 'assistant'].includes(m.role)) fail('Only user and assistant message roles are accepted');
     const text = contentText(m.content);
+    normalizedMessages.push({ role: m.role, text });
     history.push(digest(m.role + '\0' + text));
-    parts.push(`[${m.role === 'user' ? 'Human' : 'Assistant'}]\n${text}`);
   }
-  if (active.length) {
-    parts.push(`[Tool protocol]\nTools are executed by the client. To request a tool, emit ${start}{"name":"tool_name","input":{...}}${end}. Use only these delimiters for new calls; previous calls in the transcript are historical. Do not invent tool results. Stop after emitting the requested calls. You may include normal text outside calls. Match each input_schema.\nTool definitions: ${JSON.stringify(active)}\nTool choice: ${JSON.stringify(choice)}`);
-  }
-  parts.push('[Assistant]\n');
-  const prompt = parts.join('\n\n');
-  const effort = req.output_config?.effort ?? options.effort ?? 'medium';
-  if (!['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) fail('Unsupported effort level');
-  return {
-    req, tools: active, choice, start, end, sequences, inputTokens: estimate(prompt), maxOutputChars: Math.min(req.max_tokens * 4, 4 * 1024 * 1024),
-    completion: { conversation_id: req.conversation_id?.trim() ?? '', turn_key: randomUUID(), history, context_key: digest(JSON.stringify([req.system ?? '', tools, choice, thinking])), request_key: digest(JSON.stringify([history, req.model, req.system ?? '', tools, choice, thinking, effort, req.max_tokens, sequences])), model: req.model, prompt, effort, thinking, locale: options.locale ?? 'en-US', timezone: options.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'UTC' },
+
+  const formatFullPrompt = nonce => {
+    const start = `[MAGPIE_TOOL_${nonce}]`, end = `[/MAGPIE_TOOL_${nonce}]`;
+    const parts = [];
+    if (systemText !== undefined) parts.push('[System]\n' + systemText);
+    for (const m of normalizedMessages) {
+      parts.push(`[${m.role === 'user' ? 'Human' : 'Assistant'}]\n${m.text}`);
+    }
+    if (active.length) {
+      parts.push(`[Tool protocol]\nTools are executed by the client. To request a tool, emit ${start}{"name":"tool_name","input":{...}}${end}. Use only these delimiters for new calls; previous calls in the transcript are historical. Do not invent tool results. Stop after emitting the requested calls. You may include normal text outside calls. Match each input_schema.\nTool definitions: ${JSON.stringify(active)}\nTool choice: ${JSON.stringify(choice)}`);
+    }
+    parts.push('[Assistant]\n');
+    return parts.join('\n\n');
   };
+
+  const formatDelta = fromIndex => {
+    if (!Number.isSafeInteger(fromIndex) || fromIndex < 0 || fromIndex >= normalizedMessages.length) return '';
+    const tail = normalizedMessages.slice(fromIndex);
+    if (tail.length === 1 && tail[0].role === 'user') {
+      return tail[0].text.trim() ? tail[0].text : `[Human]\n${tail[0].text}`;
+    }
+    const parts = tail.map(m => `[${m.role === 'user' ? 'Human' : 'Assistant'}]\n${m.text}`);
+    parts.push('[Assistant]\n');
+    return parts.join('\n\n');
+  };
+
+  const initialNonce = typeof runtime?.toolNonce === 'string' && runtime.toolNonce.trim()
+    ? runtime.toolNonce.trim()
+    : randomUUID().replaceAll('-', '');
+  const prompt = formatFullPrompt(initialNonce);
+  const prepared = {
+    req, tools: active, choice,
+    toolNonce: initialNonce,
+    start: `[MAGPIE_TOOL_${initialNonce}]`,
+    end: `[/MAGPIE_TOOL_${initialNonce}]`,
+    sequences,
+    messages: normalizedMessages,
+    inputTokens: estimate(prompt),
+    maxOutputChars: Math.min(req.max_tokens * 4, 4 * 1024 * 1024),
+    setToolNonce(nextNonce) {
+      if (typeof nextNonce !== 'string' || !nextNonce.trim() || nextNonce === this.toolNonce) return;
+      const clean = nextNonce.trim();
+      this.toolNonce = clean;
+      this.start = `[MAGPIE_TOOL_${clean}]`;
+      this.end = `[/MAGPIE_TOOL_${clean}]`;
+      this.completion.prompt = formatFullPrompt(clean);
+      this.inputTokens = estimate(this.completion.prompt);
+    },
+    formatDelta,
+    completion: {
+      conversation_id: req.conversation_id?.trim() ?? '',
+      turn_key: randomUUID(),
+      history,
+      context_key: digest(JSON.stringify([req.system ?? '', tools, choice, thinking])),
+      request_key: digest(JSON.stringify([history, req.model, req.system ?? '', tools, choice, thinking, effort, req.max_tokens, sequences])),
+      model: req.model,
+      prompt,
+      effort,
+      thinking,
+      locale: options.locale ?? 'en-US',
+      timezone: options.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'UTC',
+    },
+  };
+  return prepared;
 }
 
 // Incremental framing survives delimiter splits and JSON strings containing closing markers.
@@ -192,6 +289,14 @@ export async function* translate(source, p) {
   const matcher = new StopMatcher(p.sequences);
   let index = 0, textOpen = false, calls = 0, outputChars = 0, stopped = false, limited = false;
   let upstreamReason = 'end_turn';
+  const assistantBlocks = [];
+  let currentText = '';
+  const flushTextBlock = () => {
+    if (textOpen) {
+      assistantBlocks.push({ type: 'text', text: currentText });
+      currentText = '';
+    }
+  };
   const emitText = function* (text) {
     if (!text) return;
     const left = p.maxOutputChars - outputChars;
@@ -203,8 +308,9 @@ export async function* translate(source, p) {
     if (count >= left) limited = true;
     text = text.slice(0, end);
     if (!text) return;
-    if (!textOpen) { yield { type: 'content_block_start', index, content_block: { type: 'text', text: '' } }; textOpen = true; }
+    if (!textOpen) { yield { type: 'content_block_start', index, content_block: { type: 'text', text: '' } }; textOpen = true; currentText = ''; }
     outputChars += count;
+    currentText += text;
     yield { type: 'content_block_delta', index, delta: { type: 'text_delta', text } };
   };
   const emit = function* (items) {
@@ -215,7 +321,7 @@ export async function* translate(source, p) {
       } else if (item.tool) {
         yield* emitText(matcher.feed('', true));
         if (limited || matcher.matched) return;
-        if (textOpen) { yield { type: 'content_block_stop', index: index++ }; textOpen = false; }
+        if (textOpen) { flushTextBlock(); yield { type: 'content_block_stop', index: index++ }; textOpen = false; }
         calls++;
         if (p.choice.disable_parallel_tool_use && calls > 1) throw new BackendError('Model emitted parallel tool calls when disabled');
         const { input, ...block } = item.tool;
@@ -223,6 +329,7 @@ export async function* translate(source, p) {
         const size = charCount(json);
         if (outputChars + size > p.maxOutputChars) throw new BackendError('Tool call exceeds the estimated output budget; increase max_tokens');
         outputChars += size;
+        assistantBlocks.push({ type: 'tool_use', id: block.id, name: block.name, input });
         yield { type: 'content_block_start', index, content_block: { ...block, input: {} } };
         yield { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: json } };
         yield { type: 'content_block_stop', index: index++ };
@@ -257,9 +364,10 @@ export async function* translate(source, p) {
   if (parser && !limited && !matcher.matched) yield* emit(parser.items('', true));
   if (!limited && !matcher.matched) yield* emitText(matcher.feed('', true));
   if (!limited && !matcher.matched && upstreamReason === 'end_turn' && ['any', 'tool'].includes(p.choice.type) && !calls) throw new BackendError('Model did not produce the required tool call');
-  if (textOpen) yield { type: 'content_block_stop', index };
+  if (textOpen) { flushTextBlock(); yield { type: 'content_block_stop', index }; }
   const reason = limited ? 'max_tokens' : matcher.matched ? 'stop_sequence' : upstreamReason === 'refusal' ? 'refusal' : calls ? 'tool_use' : upstreamReason;
   p.keepConversation = stopped && !limited && !matcher.matched;
+  if (p.keepConversation) p.onAssistantCompleted?.(assistantBlocks);
   yield { type: 'message_delta', delta: { stop_reason: reason, stop_sequence: reason === 'stop_sequence' ? matcher.matched : null }, usage: { output_tokens: Math.ceil(outputChars / 4) } };
   yield { type: 'message_stop' };
 }

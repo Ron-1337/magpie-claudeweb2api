@@ -247,3 +247,54 @@ test('conversation IDs are validated and history fingerprints exclude random too
   assert.equal(a.completion.request_key, b.completion.request_key);
   assert.notEqual(a.completion.prompt, b.completion.prompt);
 });
+
+test('effort header, body precedence, thinking linkage, stable tool nonce, and delta formatting', () => {
+  // Default request with no thinking/effort keeps thinking=off and effort=medium.
+  const def = prepare(request());
+  assert.equal(def.completion.effort, 'medium');
+  assert.equal(def.completion.thinking, 'off');
+
+  // x-magpie-effort enables adaptive thinking and sets effort.
+  const fromHeader = prepare(request(), {}, { headerEffort: 'high' });
+  assert.equal(fromHeader.completion.effort, 'high');
+  assert.equal(fromHeader.completion.thinking, 'auto');
+
+  // output_config.effort takes precedence over x-magpie-effort header.
+  const fromBody = prepare(request({ output_config: { effort: 'xhigh' } }), {}, { headerEffort: 'low' });
+  assert.equal(fromBody.completion.effort, 'xhigh');
+  assert.equal(fromBody.completion.thinking, 'auto');
+
+  // minimal maps to low; none/off keeps thinking=off.
+  assert.equal(prepare(request(), {}, { headerEffort: 'minimal' }).completion.effort, 'low');
+  const offHeader = prepare(request(), { effort: 'high' }, { headerEffort: 'off' });
+  assert.equal(offHeader.completion.thinking, 'off');
+
+  // Explicit thinking: disabled stays off even when effort is set.
+  const disabledWithEffort = prepare(request({ thinking: { type: 'disabled' }, output_config: { effort: 'high' } }));
+  assert.equal(disabledWithEffort.completion.thinking, 'off');
+  assert.equal(disabledWithEffort.completion.effort, 'high');
+
+  // Changing effort alone does not invalidate context_key (preserves conversation cache).
+  const effMed = prepare(request(), {}, { headerEffort: 'medium' });
+  const effMax = prepare(request(), {}, { headerEffort: 'max' });
+  assert.equal(effMed.completion.context_key, effMax.completion.context_key);
+  assert.notEqual(effMed.completion.request_key, effMax.completion.request_key);
+
+  // setToolNonce pins tool delimiters consistently across turns, and formatDelta extracts only new messages.
+  const multi = prepare(request({
+    system: 'SYSTEM PROMPT',
+    tools: [tool],
+    messages: [
+      { role: 'user', content: 'first question' },
+      { role: 'assistant', content: 'first answer' },
+      { role: 'user', content: 'second question' },
+    ],
+  }));
+  multi.setToolNonce('fixednonce123');
+  assert.equal(multi.start, '[MAGPIE_TOOL_fixednonce123]');
+  assert.match(multi.completion.prompt, /\[MAGPIE_TOOL_fixednonce123\]/);
+  const delta = multi.formatDelta(2);
+  assert.equal(delta, 'second question');
+  assert.equal(delta.includes('SYSTEM PROMPT'), false);
+  assert.equal(delta.includes('first question'), false);
+});

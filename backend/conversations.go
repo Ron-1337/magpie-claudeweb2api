@@ -9,6 +9,13 @@ import (
 
 const conversationTTL = 30 * time.Minute
 const maxConversations = 16
+const maxConversationNodes = 64
+
+type conversationNode struct {
+	historyLength int
+	historyHash   [32]byte
+	assistantUUID string
+}
 
 type conversation struct {
 	uuid, parent, model    string
@@ -16,21 +23,90 @@ type conversation struct {
 	turnKey                string
 	historyLength          int
 	historyHash            [32]byte
+	nodes                  []conversationNode
 	used                   time.Time
+}
+
+func (s *conversation) findNode(baseLen int, history []string) (string, bool) {
+	if baseLen <= 0 || baseLen > len(history) {
+		return "", false
+	}
+	want := historyHash(history[:baseLen])
+	for i := len(s.nodes) - 1; i >= 0; i-- {
+		n := s.nodes[i]
+		if n.historyLength == baseLen && n.historyHash == want {
+			return n.assistantUUID, true
+		}
+	}
+	return "", false
+}
+
+func (s *conversation) recordNode(baseLen int, history []string, assistantUUID string) {
+	if len(history) == 0 || assistantUUID == "" {
+		return
+	}
+	kept := s.nodes[:0]
+	for _, n := range s.nodes {
+		if baseLen > 0 && n.historyLength > baseLen {
+			continue
+		}
+		if n.historyLength >= len(history) {
+			continue
+		}
+		kept = append(kept, n)
+	}
+	kept = append(kept, conversationNode{
+		historyLength: len(history),
+		historyHash:   historyHash(history),
+		assistantUUID: assistantUUID,
+	})
+	if len(kept) > maxConversationNodes {
+		kept = append([]conversationNode(nil), kept[len(kept)-maxConversationNodes:]...)
+	}
+	s.nodes = kept
 }
 
 // Access is serialized by the account guard. No transcript or credentials are
 // written to disk; memory and remote conversations are bounded per account.
-func (c *client) conversation(ctx context.Context, p completion) (*conversation, error) {
+// Returns the active conversation, parent assistant UUID (if continuing/rewinding),
+// and whether delta_prompt should be sent instead of full prompt.
+func (c *client) conversation(ctx context.Context, p completion) (*conversation, string, bool, error) {
 	id, model := p.ConversationID, p.Model
+	var parentUUID string
+	useDelta := false
 	for key, state := range c.conversations {
-		if time.Since(state.used) >= conversationTTL || key == id && (state.model != model || state.contextKey != p.ContextKey || !historyExtends(state, p.History)) {
+		if time.Since(state.used) >= conversationTTL {
 			delete(c.conversations, key)
 			c.delete(state.uuid)
+			continue
+		}
+		if key != id {
+			continue
+		}
+		if state.model != model || state.contextKey != p.ContextKey || p.BaseHistoryLength < 0 {
+			delete(c.conversations, key)
+			c.delete(state.uuid)
+			continue
+		}
+		if p.BaseHistoryLength > 0 && p.DeltaPrompt != "" {
+			if matchedParent, ok := state.findNode(p.BaseHistoryLength, p.History); ok {
+				parentUUID = matchedParent
+				useDelta = true
+			} else {
+				delete(c.conversations, key)
+				c.delete(state.uuid)
+			}
+			continue
+		}
+		if !historyExtends(state, p.History) {
+			delete(c.conversations, key)
+			c.delete(state.uuid)
+		} else {
+			parentUUID = state.parent
 		}
 	}
 	if state := c.conversations[id]; state != nil {
-		return state, nil
+		return state, parentUUID, useDelta, nil
 	}
 	if len(c.conversations) >= maxConversations {
 		var oldestKey string
@@ -45,11 +121,11 @@ func (c *client) conversation(ctx context.Context, p completion) (*conversation,
 	}
 	uuid, err := c.create(ctx)
 	if err != nil {
-		return nil, err
+		return nil, "", false, err
 	}
 	state := &conversation{uuid: uuid, model: model, contextKey: p.ContextKey, used: time.Now()}
 	c.conversations[id] = state
-	return state, nil
+	return state, "", false, nil
 }
 
 func historyExtends(previous *conversation, next []string) bool {

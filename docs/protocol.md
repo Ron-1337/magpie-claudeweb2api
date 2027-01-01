@@ -2,7 +2,7 @@
 
 ## 参数与限制
 
-接受 Magpie 生成的 `thinking: { type: 'adaptive' }` 和 `thinking: { type: 'enabled', budget_tokens: N }`，转换为网页 `thinking_mode: auto`；显式 `disabled` 或未指定时为 `off`。`output_config.effort` 优先于插件选项，网页自行分配思考预算，不保证官方 API 的 `budget_tokens` 语义。响应仅返回文本和客户端工具调用，上游思考块不透传，不提供签名思考历史。思考模式变化会重建网页会话；相同模式下调整 effort 不会被误判为已完成的重复请求。
+接受 Magpie 档位选择器下发的 `x-magpie-effort` 请求头、Anthropic `output_config.effort`、`thinking: { type: 'adaptive' | 'enabled' }` 及插件 `options.effort`；插件按 `model_selector/chat` 的 `effort_options` 动态向 Magpie 暴露 `capabilities.reasoning` 与 `variants`（`low` / `medium` / `high` / `xhigh` / `max`）。显式指定 `effort` 或开启 `thinking` 时转换为网页 `thinking_mode: auto`；显式 `disabled` 或 `x-magpie-effort: off/none` 时为 `off`。网页自行分配思考预算，不保证官方 API 的 `budget_tokens` 语义；响应仅返回文本和客户端工具调用，不提供签名思考历史。思考模式变化会重建网页会话；相同模式下调整 `effort` 会保持现有网页会话与前缀缓存。
 
 `max_tokens` 同样采用每个估算 token 约 4 个 Unicode 字符的输出上限，最多 4 Mi 字符；达到上限返回 `max_tokens` 并取消上游。工具参数不会被截成无效 JSON，超出预算则报错。上游的 `max_tokens` 和 `refusal` 结束原因会保留。`stop_sequences` 最多 64 个，每个不超过 8192 个 UTF-16 单元；流式输出仅暂存可能匹配停止词的尾部。
 
@@ -27,7 +27,7 @@ Magpie 的 `chat.headers` 钩子会自动传递宿主的对话标识。直接调
 }
 ```
 
-后续请求继续使用同一 ID，并携带完整历史。当前 prompt 序列化仍与原项目一样包含完整历史，尚未改为只发送新增用户文本，因此不宣称具有原生对话的 token 优势。历史摘要检查用于避免把编辑后的对话接到旧分支。已成功完成的相同请求会返回 409，防止重试造成重复提交。
+后续请求继续使用同一 ID（即便客户端未传任何会话头，插件也会按账号/代理/模型/上下文指纹与首条消息哈希自动推导隐式会话键），并携带完整历史。当上下文未变且新历史为已提交轮次（含校验过的上轮 assistant 输出哈希）的前缀延伸时，插件仅发送新增尾段消息作为增量 `prompt`（`delta_prompt`），并沿用该会话首轮固定的工具分隔符 `nonce`，不再重复发送 `[System]`、旧历史或工具定义，从而最大化命中 Claude 网页端原生前缀缓存；若用户在客户端编辑/重生成历史中的某一轮，则直接把 `parent_message_uuid` 回退到分叉前节点继续增量续聊；若后端会话已过期、换号或前文被篡改，自动无缝回退为新建会话并发送完整 `prompt`。已成功完成的相同请求会触发 409 并透明重建新会话重试。
 
 对话在插件内绑定原来的 sessionKey 和当前生效代理（优先插件显式 `options.proxy`，否则实时读取 Magpie 的账号/Provider/全局代理）；宿主选择了不同账号或代理发生变化时会自动重建网页会话，不会把会话静默接给另一个账号。**这不是自动把 Magpie 调度器固定到原账号**。多账号使用时，应固定原账号；网关支持的 `X-Magpie-Account` 可用于明确指定账号。账号不可用时开始新对话，不会自动轮换账号来绕过限制。
 

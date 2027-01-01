@@ -12,7 +12,9 @@
 
 ## 当前状态
 
-当前版本 **0.2.2**（个人维护分支 `Ron-1337/magpie-claudeweb2api`），在原版基础上新增了：
+当前版本 **0.2.3**（个人维护分支 `Ron-1337/magpie-claudeweb2api`），在原版基础上新增了：
+- **真·增量续聊与前缀缓存复用**：同会话续接仅发送新增用户/工具结果增量（不再重复重发 `[System]`、完整历史和工具定义），按会话固定工具分隔符 `nonce`，支持编辑/重生成时的对话树节点回退及无 session 请求头的隐式前缀会话复用，最大化命中 Claude 网页端原生 Prompt Cache；
+- **动态 `effort` 档位与 Magpie 推理选择器集成**：从 `/api/organizations/{org}/model_selector/chat` 自动读取各模型支持的 `effort_options`（`low` / `medium` / `high` / `xhigh` / `max`），向 Magpie 声明 `capabilities.reasoning` 与 `variants`，并原生支持 `x-magpie-effort` 请求头、`output_config.effort` 与插件 `options.effort`（切换档位不重置会话缓存）；
 - **原生继承 Magpie 代理配置**：自动通过 `magpie.proxy(origin)` 读取当前账号代理、Provider 默认代理或 Magpie 全局代理并按请求传入 Go 传输层（无需额外填写插件 `options.proxy`，显式配置 `options.proxy` 时仍可覆盖）；
 - **脱敏错误诊断与宿主日志**：上游非 2xx / 代理连接失败 / SSE 错误返回包含端点、Cloudflare 头（`cf-mitigated` / `cf-ray` / `server`）和结构化 JSON 错误详情的脱敏报错，并通过 `client.app.log` 写入 Magpie 服务日志（严格过滤 Cookie、Token、代理密码与原始 HTML）；
 - **邮箱自动命名与账号去重**：登录时实时校验 Cookie 并读取 Claude 账号邮箱与套餐，Magpie 账号列表直接显示邮箱（替代默认 `API Key xxxx`），同邮箱重新登录自动覆盖去重；
@@ -71,7 +73,7 @@ magpie plugin add /absolute/path/to/magpie-claudeweb2api
 | `proxy` | 可选覆盖项；留空时自动继承 Magpie 的账号代理 → Provider 默认代理 → 全局代理（均未配置或设为直连时走直连）；显式填写代理 URL 或 `"direct"` 时优先使用该值 |
 | `releaseMirror` | 可选，GitHub Release 二进制下载镜像前缀（如 `https://gh-proxy.com/`），默认直连并自动复用 Magpie 代理 |
 | `persistUsageCache` | 是否将脱敏的 5h/7d 额度与套餐快照缓存到本机 `usage-cache.json`（默认 `true`，仅存 `sha256(sessionKey)`，不含任何凭据） |
-| `effort` | 网页请求的思考强度选项，默认 `medium` |
+| `effort` | 默认思考强度（`low` / `medium` / `high` / `xhigh` / `max`）；当请求通过 Magpie 档位选择器（`x-magpie-effort`）或 `output_config.effort` 指定时优先采用请求值 |
 | `locale` / `timezone` | 网页请求使用的语言和时区 |
 | `contextLimit` / `outputLimit` | 向 Magpie 声明的规划上限，不代表账号的真实套餐限制 |
 | `origin` | 默认 `https://claude.ai`；修改后会把 Cookie 发送到该地址，仅用于受信任的目标或本地测试 |
@@ -101,7 +103,7 @@ magpie plugin add /absolute/path/to/magpie-claudeweb2api
 | 签名的 extended thinking、自动登录/续期 | 暂不支持 |
 | 精确 token、prompt cache 计费 | 不支持；usage 按 Unicode 字符数 / 4 估算 |
 
-Magpie 的低、中、高推理档位可以使用。`thinking: adaptive/enabled` 转为网页接口的 `auto`，`disabled` 或未指定时为 `off`；`output_config.effort` 优先于插件的 `effort` 选项。网页不保证官方 API 的 `budget_tokens` 预算，响应仍只提供文本和客户端工具调用，不提供签名思考块。
+Magpie 的推理/effort 档位选择器可直接使用：插件从 `model_selector/chat` 自动声明各模型的 `capabilities.reasoning` 与 `variants`（如 `low` / `medium` / `high` / `xhigh` / `max`），并按 `output_config.effort` > `x-magpie-effort` > `reasoning_effort` > 插件 `options.effort` > `medium` 优先级生效。显式指定 `effort` 或 `thinking: adaptive/enabled` 时自动转为网页接口 `thinking_mode: auto`；显式 `disabled` 或 `x-magpie-effort: off/none` 为 `off`。网页不保证官方 API 的 `budget_tokens` 预算，响应仍只提供文本和客户端工具调用，不提供签名思考块。
 
 这是网页接口适配器，采样参数、system 优先级和工具协议不能等价于官方 API。工具调用通过提示词协议模拟，返回标准 `tool_use` 后交给客户端执行；后端不会执行客户端的 Bash、Read 或 Write。
 

@@ -46,7 +46,7 @@ process.on('message', async ({ id, action, value }) => {
       if ('proxy' in value) options.proxy = value.proxy;
       try {
         const models = await hooks.provider.models({ models: {} }, { auth, refresh: value.refresh });
-        result = { ok: true, models: Object.keys(models) };
+        result = { ok: true, models: Object.keys(models), details: models };
       } catch (error) {
         result = { ok: false, status: error.status, signIn: error.signIn, message: error.message };
       }

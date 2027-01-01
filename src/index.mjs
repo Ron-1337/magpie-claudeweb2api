@@ -1,6 +1,6 @@
 import { Bridge, BackendError } from './bridge.mjs';
 import { UsageCacheStore } from './cache.mjs';
-import { prepare, response, errorBody } from './protocol.mjs';
+import { prepare, response, errorBody, historyPrefixHash, assistantHistoryHash } from './protocol.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 
@@ -24,6 +24,9 @@ export default {
     }
     for (const name of ['locale', 'timezone']) {
       if (options[name] !== undefined && (typeof options[name] !== 'string' || !options[name].trim())) throw new Error(`${name} must be a nonempty string`);
+    }
+    if (options.effort !== undefined && (typeof options.effort !== 'string' || !['low', 'medium', 'high', 'xhigh', 'max'].includes(options.effort.trim().toLowerCase()))) {
+      throw new Error('effort must be one of low, medium, high, xhigh, max');
     }
     if (options.releaseMirror !== undefined && typeof options.releaseMirror !== 'string') {
       throw new Error('releaseMirror must be a URL prefix string');
@@ -180,8 +183,9 @@ export default {
               let resolvedProxy = 'direct';
               try {
                 if (new URL(url).pathname !== '/v1/messages' || (init.method ?? 'POST').toUpperCase() !== 'POST') throw new BackendError('This provider serves Anthropic Messages only', 400);
-                const p = prepare(init.body, options);
                 const headers = new Headers(init.headers);
+                const headerEffort = headers.get('x-magpie-effort') ?? '';
+                const p = prepare(init.body, options, { headerEffort });
                 const named = ['x-claudeweb-conversation', 'x-magpie-session', 'x-session-id', 'x-opencode-session', 'session_id'].map(name => headers.get(name)).find(Boolean);
                 if (!p.completion.conversation_id && named) p.completion.conversation_id = digest(named);
                 const auth = await getAuth();
@@ -191,19 +195,85 @@ export default {
                 }
                 const cmd = await command('complete', auth, { completion: p.completion });
                 resolvedProxy = cmd.proxy;
-                const id = p.completion.conversation_id;
+                const owner = authOwner || sessionOwner(auth.key);
+                // Even when clients omit session headers, derive a stable implicit
+                // session key from (account, proxy, model, contextKey, firstMessageHash)
+                // so multi-turn histories reuse the active Claude web conversation & cache.
+                let id = p.completion.conversation_id;
+                if (!id && p.completion.history.length > 0) {
+                  id = digest(['implicit', owner, cmd.proxy, p.completion.model, p.completion.context_key, p.completion.history[0]].join('\0'));
+                  p.completion.conversation_id = id;
+                }
                 let backendId = id;
-                let owner;
+                let matchedBaseLen = 0;
+                let binding;
                 if (id) {
                   const now = Date.now();
                   for (const [key, value] of bindings) if (now - value.used >= 30 * 60_000) bindings.delete(key);
-                  owner = authOwner || sessionOwner(auth.key);
                   const prior = bindings.get(id);
                   if (!prior && bindings.size >= 1024) throw new BackendError('Conversation binding capacity is busy; wait for idle sessions to expire', 429, '60');
-                  // Reuse the active backend conversation for the same account & proxy;
-                  // start a fresh backend conversation on account/proxy switch instead of returning 409.
-                  backendId = !prior ? id : (prior.owner === owner && prior.proxy === cmd.proxy ? prior.backendId : randomUUID());
-                  bindings.set(id, { owner, proxy: cmd.proxy, backendId, used: now });
+                  const sameTransport = prior && prior.owner === owner && prior.proxy === cmd.proxy;
+                  const sameContext = sameTransport && prior.model === p.completion.model && prior.contextKey === p.completion.context_key;
+                  backendId = !prior ? id : (sameTransport ? prior.backendId : randomUUID());
+                  let activeTurns = sameContext && Array.isArray(prior.turns) ? prior.turns : [];
+                  let toolNonce = sameContext && prior.toolNonce ? prior.toolNonce : p.toolNonce;
+
+                  if (sameContext && activeTurns.length > 0 && p.completion.request_key !== prior.lastRequestKey) {
+                    p.setToolNonce(toolNonce);
+                    let matched = null;
+                    for (let i = activeTurns.length - 1; i >= 0; i--) {
+                      const turn = activeTurns[i];
+                      if (
+                        p.completion.history.length > turn.reqLen + 1 &&
+                        p.completion.history[turn.reqLen] === turn.assistantHash &&
+                        historyPrefixHash(p.completion.history, turn.reqLen) === turn.reqHash
+                      ) {
+                        matched = turn;
+                        break;
+                      }
+                    }
+                    if (matched) {
+                      const delta = p.formatDelta(matched.reqLen + 1);
+                      if (delta) {
+                        matchedBaseLen = matched.reqLen;
+                        p.completion.base_history_length = matched.reqLen;
+                        p.completion.delta_prompt = delta;
+                      }
+                    } else {
+                      // History diverged or assistant output was edited: force fresh
+                      // conversation with full prompt instead of duplicating context.
+                      p.completion.base_history_length = -1;
+                      activeTurns = [];
+                      toolNonce = randomUUID().replaceAll('-', '');
+                      p.setToolNonce(toolNonce);
+                    }
+                  } else {
+                    p.setToolNonce(toolNonce);
+                  }
+
+                  binding = {
+                    owner,
+                    proxy: cmd.proxy,
+                    backendId,
+                    model: p.completion.model,
+                    contextKey: p.completion.context_key,
+                    toolNonce,
+                    turns: activeTurns,
+                    lastRequestKey: sameContext ? (prior.lastRequestKey ?? '') : '',
+                    used: now,
+                  };
+                  bindings.set(id, binding);
+
+                  const reqLen = p.completion.history.length;
+                  const reqHash = historyPrefixHash(p.completion.history, reqLen);
+                  p.onAssistantCompleted = assistantBlocks => {
+                    const assistantHash = assistantHistoryHash(assistantBlocks);
+                    const kept = binding.turns.filter(t => (matchedBaseLen > 0 ? t.reqLen <= matchedBaseLen : true) && t.reqLen < reqLen);
+                    kept.push({ reqLen, reqHash, assistantHash });
+                    binding.turns = kept.length > 64 ? kept.slice(-64) : kept;
+                    binding.lastRequestKey = p.completion.request_key;
+                    binding.used = Date.now();
+                  };
                 }
                 const openTurn = async (conversationId, turnKey) => {
                   const turnCmd = { ...cmd, completion: { ...p.completion, conversation_id: conversationId, turn_key: turnKey } };
@@ -236,7 +306,15 @@ export default {
                   // On 409 (e.g. duplicate turn retry), transparently recreate a fresh backend conversation once.
                   if (!id || error?.status !== 409 || init.signal?.aborted) throw error;
                   backendId = randomUUID();
-                  bindings.set(id, { owner, proxy: cmd.proxy, backendId, used: Date.now() });
+                  matchedBaseLen = 0;
+                  p.completion.base_history_length = 0;
+                  delete p.completion.delta_prompt;
+                  if (binding) {
+                    binding.backendId = backendId;
+                    binding.turns = [];
+                    binding.lastRequestKey = '';
+                    binding.used = Date.now();
+                  }
                   source = await openTurn(backendId, randomUUID());
                 }
                 return await response(source, p, init.signal);
@@ -309,14 +387,20 @@ export default {
         async models(provider, { auth, signal, refresh } = {}) {
           if (!auth) return provider.models;
           const cat = await probeCatalog(auth, { fresh: Boolean(refresh), signal, action: 'models' });
-          return Object.fromEntries(cat.models.map(m => [m.id, {
-            id: m.id,
-            name: m.name || m.id,
-            api: { id: m.id, url: 'https://claude-web.invalid/v1', npm: '@ai-sdk/anthropic' },
-            // These are adapter planning limits, not claims about the subscription's limits.
-            limit: { context: options.contextLimit ?? 200_000, output: options.outputLimit ?? 8192 },
-            capabilities: { reasoning: false, toolcall: true, attachment: false, input: { text: true, image: false }, output: { text: true } },
-          }]));
+          return Object.fromEntries(cat.models.map(m => {
+            const efforts = Array.isArray(m.efforts) ? m.efforts.filter(level => typeof level === 'string' && level) : [];
+            const reasoning = Boolean(m.supportsThinking || efforts.length > 0);
+            const variants = Object.fromEntries(efforts.map(level => [level, {}]));
+            return [m.id, {
+              id: m.id,
+              name: m.name || m.id,
+              api: { id: m.id, url: 'https://claude-web.invalid/v1', npm: '@ai-sdk/anthropic' },
+              // These are adapter planning limits, not claims about the subscription's limits.
+              limit: { context: options.contextLimit ?? 200_000, output: options.outputLimit ?? 8192 },
+              capabilities: { reasoning, toolcall: true, attachment: false, input: { text: true, image: false }, output: { text: true } },
+              ...(efforts.length ? { variants } : {}),
+            }];
+          }));
         },
       },
     };
