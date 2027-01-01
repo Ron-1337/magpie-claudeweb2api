@@ -838,7 +838,14 @@ func (c *client) complete(ctx context.Context, p completion, head func(), emit f
 	resp, e := c.request(ctx, "POST", "/api/organizations/"+url.PathEscape(org)+"/chat_conversations/"+url.PathEscape(conv)+"/completion", body, "/chat/"+conv)
 	if e != nil {
 		if state != nil {
-			c.forgetConversation(p.ConversationID, state)
+			// Keep an already-committed conversation alive across transient
+			// pre-stream failures (429/502/503/504) so A -> B -> A failback
+			// can resume from the last committed node without rebuilding.
+			var api *apiError
+			transient := errors.As(e, &api) && (api.Status == 429 || api.Status == 502 || api.Status == 503 || api.Status == 504)
+			if state.parent == "" || !transient {
+				c.forgetConversation(p.ConversationID, state)
+			}
 		}
 		return e
 	}

@@ -197,11 +197,12 @@ export default {
                 resolvedProxy = cmd.proxy;
                 const owner = authOwner || sessionOwner(auth.key);
                 // Even when clients omit session headers, derive a stable implicit
-                // session key from (account, proxy, model, contextKey, firstMessageHash)
-                // so multi-turn histories reuse the active Claude web conversation & cache.
+                // session key from (model, contextKey, firstMessageHash) so multi-turn
+                // histories (including A -> B -> A account failback) reuse the active
+                // Claude web conversation & cache per (session, account, proxy).
                 let id = p.completion.conversation_id;
                 if (!id && p.completion.history.length > 0) {
-                  id = digest(['implicit', owner, cmd.proxy, p.completion.model, p.completion.context_key, p.completion.history[0]].join('\0'));
+                  id = digest(['implicit', p.completion.model, p.completion.context_key, p.completion.history[0]].join('\0'));
                   p.completion.conversation_id = id;
                 }
                 let backendId = id;
@@ -210,11 +211,14 @@ export default {
                 if (id) {
                   const now = Date.now();
                   for (const [key, value] of bindings) if (now - value.used >= 30 * 60_000) bindings.delete(key);
-                  const prior = bindings.get(id);
-                  if (!prior && bindings.size >= 1024) throw new BackendError('Conversation binding capacity is busy; wait for idle sessions to expire', 429, '60');
-                  const sameTransport = prior && prior.owner === owner && prior.proxy === cmd.proxy;
-                  const sameContext = sameTransport && prior.model === p.completion.model && prior.contextKey === p.completion.context_key;
-                  backendId = !prior ? id : (sameTransport ? prior.backendId : randomUUID());
+                  // Key per (session, account, proxy) so temporary failover A -> B does not
+                  // clobber A's binding; when traffic returns B -> A, A resumes its original
+                  // conversation and appends only the intervening B turns + new turn as a delta.
+                  const bindingKey = `${id}\0${owner}\0${cmd.proxy}`;
+                  const prior = bindings.get(bindingKey);
+                  if (!prior && bindings.size >= 2048) throw new BackendError('Conversation binding capacity is busy; wait for idle sessions to expire', 429, '60');
+                  const sameContext = prior && prior.model === p.completion.model && prior.contextKey === p.completion.context_key;
+                  backendId = prior ? prior.backendId : id;
                   let activeTurns = sameContext && Array.isArray(prior.turns) ? prior.turns : [];
                   let toolNonce = sameContext && prior.toolNonce ? prior.toolNonce : p.toolNonce;
 
@@ -262,7 +266,7 @@ export default {
                     lastRequestKey: sameContext ? (prior.lastRequestKey ?? '') : '',
                     used: now,
                   };
-                  bindings.set(id, binding);
+                  bindings.set(bindingKey, binding);
 
                   const reqLen = p.completion.history.length;
                   const reqHash = historyPrefixHash(p.completion.history, reqLen);

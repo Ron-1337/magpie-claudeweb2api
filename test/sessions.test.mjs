@@ -350,3 +350,139 @@ test('incremental delta reuse (tools, rewind, implicit session) and dynamic effo
   await stop();
   assert.equal(host.exitCode, 0);
 });
+
+test('A -> B -> A -> B account failover preserves each account conversation and appends only intervening turns', { timeout: 30_000 }, async t => {
+  let creates = 0;
+  let failAOnce = false;
+  const turns = [];
+  const server = http.createServer((req, res) => {
+    const cookie = req.headers.cookie ?? '';
+    const session = cookie.match(/sessionKey=([^;\s]+)/)?.[1] ?? '';
+    if (req.url === '/api/organizations') {
+      return res.end(JSON.stringify([{ uuid: 'org-' + session }]));
+    }
+    if (req.method === 'DELETE') {
+      res.writeHead(204);
+      return res.end();
+    }
+    if (req.url.endsWith('/chat_conversations')) {
+      return res.end(JSON.stringify({ uuid: `${session}-conv-${++creates}` }));
+    }
+    if (req.url.endsWith('/completion')) {
+      let body = '';
+      req.on('data', part => { body += part; });
+      req.on('end', () => {
+        if (session === 'acc-A' && failAOnce) {
+          failAOnce = false;
+          res.writeHead(503, { 'cf-ray': '9transient-TPE', server: 'cloudflare' });
+          return res.end();
+        }
+        const parsed = JSON.parse(body);
+        turns.push({ session, path: req.url, body: parsed });
+        res.setHeader('content-type', 'text/event-stream');
+        const reply = `reply-from-${session}-turn-${turns.length}`;
+        res.end(`data: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: reply } })}\n\ndata: {"type":"message_stop"}\n\n`);
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+
+  const host = fork(new URL('./fixtures/plugin-host.mjs', import.meta.url), [], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  let sequence = 0;
+  const pending = new Map();
+  host.on('message', ({ id, result, error }) => {
+    const task = pending.get(id);
+    if (!task) return;
+    pending.delete(id);
+    if (error) task.reject(new Error(error));
+    else task.resolve(result);
+  });
+  const fail = error => { for (const task of pending.values()) task.reject(error); pending.clear(); };
+  host.on('error', fail);
+  host.on('exit', () => fail(new Error('Test plugin host exited')));
+  const rpc = (action, value) => new Promise((resolve, reject) => {
+    const id = ++sequence;
+    pending.set(id, { resolve, reject });
+    host.send({ id, action, value }, error => { if (error) { pending.delete(id); reject(error); } });
+  });
+  const stop = async () => {
+    if (host.exitCode !== null || host.signalCode !== null) return;
+    const exited = once(host, 'exit');
+    host.send({ action: 'exit' });
+    await exited;
+  };
+  t.after(async () => {
+    await stop();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+
+  await rpc('load', { origin: `http://127.0.0.1:${server.address().port}`, proxy: 'direct', persistUsageCache: false });
+  const authA = { type: 'api', key: 'acc-A' };
+  const authB = { type: 'api', key: 'acc-B' };
+  const messages = [{ role: 'user', content: 'turn-1-on-A' }];
+  const call = (auth, msgs) => rpc('fetch', {
+    url: 'https://claude-web.invalid/v1/messages',
+    init: {
+      method: 'POST',
+      headers: { 'x-magpie-session': 'failback-session' },
+      body: JSON.stringify({ model: 'claude-sonnet-5-6', system: 'LONG_SYSTEM_PROMPT', max_tokens: 200, messages: msgs }),
+    },
+    auth,
+  });
+
+  // 1. Turn 1 on Account A -> creates acc-A-conv-1 with full prompt.
+  const r1 = await call(authA, messages);
+  assert.equal(r1.status, 200);
+  const a1 = JSON.parse(r1.body).content[0].text;
+  assert.equal(creates, 1);
+  assert.match(turns[0].body.prompt, /LONG_SYSTEM_PROMPT/);
+
+  // 2. Turn 2 tries Account A -> transient 503; Magpie fails over to Account B -> creates acc-B-conv-2 with full prompt.
+  messages.push({ role: 'assistant', content: a1 }, { role: 'user', content: 'turn-2-failover-to-B' });
+  failAOnce = true;
+  const r2FailA = await call(authA, messages);
+  assert.equal(r2FailA.status, 503);
+  const r2B = await call(authB, messages);
+  assert.equal(r2B.status, 200);
+  const b2 = JSON.parse(r2B.body).content[0].text;
+  assert.equal(creates, 2);
+  assert.equal(turns[1].session, 'acc-B');
+  assert.match(turns[1].body.prompt, /LONG_SYSTEM_PROMPT/);
+
+  // 3. Turn 3 fails back to Account A -> MUST reuse acc-A-conv-1 (parent=Turn 1 A) and append ONLY Turn 2 (B) + Turn 3!
+  messages.push({ role: 'assistant', content: b2 }, { role: 'user', content: 'turn-3-back-on-A' });
+  const r3A = await call(authA, messages);
+  assert.equal(r3A.status, 200);
+  const a3 = JSON.parse(r3A.body).content[0].text;
+  assert.equal(creates, 2, 'returning to Account A must reuse acc-A-conv-1 without creating a new conversation');
+  assert.equal(turns[2].session, 'acc-A');
+  assert.equal(turns[2].path, turns[0].path);
+  assert.equal(turns[2].body.parent_message_uuid, turns[0].body.turn_message_uuids.assistant_message_uuid);
+  assert.equal(turns[2].body.prompt.includes('LONG_SYSTEM_PROMPT'), false, 'must not resend system prompt');
+  assert.equal(turns[2].body.prompt.includes('turn-1-on-A'), false, 'must not resend Turn 1');
+  assert.match(turns[2].body.prompt, /turn-2-failover-to-B/);
+  assert.match(turns[2].body.prompt, new RegExp(b2));
+  assert.match(turns[2].body.prompt, /turn-3-back-on-A/);
+
+  // 4. Turn 4 switches back to Account B -> MUST reuse acc-B-conv-2 (parent=Turn 2 B) and append ONLY Turn 3 (A) + Turn 4!
+  messages.push({ role: 'assistant', content: a3 }, { role: 'user', content: 'turn-4-back-on-B' });
+  const r4B = await call(authB, messages);
+  assert.equal(r4B.status, 200);
+  assert.equal(creates, 2, 'returning to Account B must also reuse acc-B-conv-2');
+  assert.equal(turns[3].session, 'acc-B');
+  assert.equal(turns[3].path, turns[1].path);
+  assert.equal(turns[3].body.parent_message_uuid, turns[1].body.turn_message_uuids.assistant_message_uuid);
+  assert.equal(turns[3].body.prompt.includes('LONG_SYSTEM_PROMPT'), false);
+  assert.equal(turns[3].body.prompt.includes('turn-2-failover-to-B'), false);
+  assert.match(turns[3].body.prompt, /turn-3-back-on-A/);
+  assert.match(turns[3].body.prompt, new RegExp(a3));
+  assert.match(turns[3].body.prompt, /turn-4-back-on-B/);
+
+  await stop();
+  assert.equal(host.exitCode, 0);
+});

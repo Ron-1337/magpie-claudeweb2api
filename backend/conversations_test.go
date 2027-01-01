@@ -411,3 +411,86 @@ func TestDeltaPromptReuseAndBranchRewind(t *testing.T) {
 		t.Fatalf("Turn 5 did not fall back to full prompt when conversation missing: %+v", turns[4])
 	}
 }
+
+func TestTransientPreStreamErrorPreservesCommittedConversation(t *testing.T) {
+	var creates, deletes, completionHits atomic.Int32
+	var seenPrompts []string
+	var seenParents []string
+	var seenAssistants []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/organizations":
+			fmt.Fprint(w, `[{"uuid":"org"}]`)
+		case r.Method == "DELETE":
+			deletes.Add(1)
+			w.WriteHeader(204)
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/chat_conversations"):
+			fmt.Fprintf(w, `{"uuid":"conv-%d"}`, creates.Add(1))
+		case strings.HasSuffix(r.URL.Path, "/completion"):
+			hit := completionHits.Add(1)
+			var body struct {
+				Prompt string `json:"prompt"`
+				Parent string `json:"parent_message_uuid"`
+				Turns  struct {
+					Assistant string `json:"assistant_message_uuid"`
+				} `json:"turn_message_uuids"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if hit == 2 {
+				// Simulate transient 503 on Turn 2 before stream starts.
+				w.WriteHeader(503)
+				return
+			}
+			seenPrompts = append(seenPrompts, body.Prompt)
+			seenParents = append(seenParents, body.Parent)
+			seenAssistants = append(seenAssistants, body.Turns.Assistant)
+			fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+
+	c, err := newClient(server.URL, "", credentials{Key: "transient-acc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeClients([]*client{c})
+	send := func(p completion) error {
+		return c.complete(context.Background(), p, func() {}, func(json.RawMessage) error { return nil })
+	}
+
+	// Turn 1 succeeds on conv-1.
+	if err := send(completion{
+		ConversationID: "s1", Model: "claude-sonnet-5-6", ContextKey: "ctx", RequestKey: "rk1",
+		History: []string{"u1"}, Prompt: "FULL-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 2 hits transient 503 before stream opens -> conv-1 must NOT be deleted/forgotten.
+	if err := send(completion{
+		ConversationID: "s1", Model: "claude-sonnet-5-6", ContextKey: "ctx", RequestKey: "rk2",
+		History: []string{"u1", "a1", "u2"}, Prompt: "FULL-2", DeltaPrompt: "DELTA-2", BaseHistoryLength: 1,
+	}); err == nil || publicError(err).Status != 503 {
+		t.Fatalf("expected 503 on Turn 2, got %v", err)
+	}
+	if deletes.Load() != 0 {
+		t.Fatalf("transient 503 deleted committed conversation, deletes=%d", deletes.Load())
+	}
+
+	// Turn 3 (failback after Account B ran Turn 2) resumes conv-1 from Turn 1's assistant UUID with multi-turn delta!
+	if err := send(completion{
+		ConversationID: "s1", Model: "claude-sonnet-5-6", ContextKey: "ctx", RequestKey: "rk3",
+		History: []string{"u1", "a1", "u2", "b2", "u3"}, Prompt: "FULL-3-UNUSED",
+		DeltaPrompt: "[Human]\nu2\n\n[Assistant]\nb2\n\n[Human]\nu3\n\n[Assistant]\n", BaseHistoryLength: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if creates.Load() != 1 || deletes.Load() != 0 {
+		t.Fatalf("expected single conv-1 reused across transient 503, creates=%d deletes=%d", creates.Load(), deletes.Load())
+	}
+	if len(seenPrompts) != 2 || seenParents[1] != seenAssistants[0] || !strings.Contains(seenPrompts[1], "b2") {
+		t.Fatalf("failback did not resume from Turn 1 with B delta: prompts=%q parents=%q assistants=%q", seenPrompts, seenParents, seenAssistants)
+	}
+}

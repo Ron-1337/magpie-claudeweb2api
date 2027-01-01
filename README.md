@@ -12,8 +12,8 @@
 
 ## 当前状态
 
-当前版本 **0.2.3**（个人维护分支 `Ron-1337/magpie-claudeweb2api`），在原版基础上新增了：
-- **真·增量续聊与前缀缓存复用**：同会话续接仅发送新增用户/工具结果增量（不再重复重发 `[System]`、完整历史和工具定义），按会话固定工具分隔符 `nonce`，支持编辑/重生成时的对话树节点回退及无 session 请求头的隐式前缀会话复用，最大化命中 Claude 网页端原生 Prompt Cache；
+当前版本 **0.2.4**（个人维护分支 `Ron-1337/magpie-claudeweb2api`），在原版基础上新增了：
+- **真·增量续聊与跨号回切复用（`A → B → A`）**：会话绑定按 `(session, account, proxy)` 复合键隔离维护，且账号遭遇流前瞬时失败（`429/502/503/504`）时不销毁已提交会话；同一会话临时切到 B 后再切回 A 时，直接续接 A 原有的 `conv.uuid` 与前缀缓存，只增量补发在 B 上新增的问答轮次与本轮提问（同时支持按会话固定工具分隔符 `nonce`、编辑/重生成对话树节点回退及无 session 请求头隐式复用）；
 - **动态 `effort` 档位与 Magpie 推理选择器集成**：从 `/api/organizations/{org}/model_selector/chat` 自动读取各模型支持的 `effort_options`（`low` / `medium` / `high` / `xhigh` / `max`），向 Magpie 声明 `capabilities.reasoning` 与 `variants`，并原生支持 `x-magpie-effort` 请求头、`output_config.effort` 与插件 `options.effort`（切换档位不重置会话缓存）；
 - **原生继承 Magpie 代理配置**：自动通过 `magpie.proxy(origin)` 读取当前账号代理、Provider 默认代理或 Magpie 全局代理并按请求传入 Go 传输层（无需额外填写插件 `options.proxy`，显式配置 `options.proxy` 时仍可覆盖）；
 - **脱敏错误诊断与宿主日志**：上游非 2xx / 代理连接失败 / SSE 错误返回包含端点、Cloudflare 头（`cf-mitigated` / `cf-ray` / `server`）和结构化 JSON 错误详情的脱敏报错，并通过 `client.app.log` 写入 Magpie 服务日志（严格过滤 Cookie、Token、代理密码与原始 HTML）；
