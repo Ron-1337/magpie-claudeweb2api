@@ -12,8 +12,10 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	http "github.com/bogdanfinn/fhttp"
 	tlsclient "github.com/bogdanfinn/tls-client"
@@ -48,7 +50,9 @@ func (a *accountCatalog) clone() *accountCatalog {
 	return &accountCatalog{Email: a.Email, Plan: a.Plan, Tier: a.Tier, Models: models}
 }
 
-// Upstream errors deliberately exclude response bodies, request URLs and cookies.
+// Upstream errors include only safe diagnostic metadata (status, endpoint,
+// Cloudflare/server headers, and sanitized JSON error fields), never raw HTML,
+// arbitrary response bodies, cookies, session tokens, or proxy credentials.
 type apiError struct {
 	Status     int    `json:"status"`
 	Message    string `json:"message"`
@@ -56,6 +60,126 @@ type apiError struct {
 }
 
 func (e *apiError) Error() string { return e.Message }
+
+var (
+	reURLCreds   = regexp.MustCompile(`://[^\s/@]+@`)
+	reSessionKey = regexp.MustCompile(`(?i)(sessionKey\s*=\s*)[^;\s,"']+`)
+	reAntToken   = regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]+`)
+	reBearer     = regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+`)
+	reUUIDSeg    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+)
+
+func sanitizeDiag(s string, maxRunes int) string {
+	s = reURLCreds.ReplaceAllString(s, "://***@")
+	s = reSessionKey.ReplaceAllString(s, "${1}[REDACTED]")
+	s = reAntToken.ReplaceAllString(s, "sk-ant-[REDACTED]")
+	s = reBearer.ReplaceAllString(s, "${1}[REDACTED]")
+	var b strings.Builder
+	b.Grow(len(s))
+	lastSpace := false
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			if !lastSpace {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		lastSpace = false
+	}
+	clean := strings.TrimSpace(b.String())
+	if maxRunes > 0 {
+		runes := []rune(clean)
+		if len(runes) > maxRunes {
+			clean = string(runes[:maxRunes]) + "..."
+		}
+	}
+	return clean
+}
+
+func safeEndpointPath(raw string) string {
+	path := raw
+	if idx := strings.IndexByte(path, '?'); idx >= 0 {
+		path = path[:idx]
+	}
+	parts := strings.Split(path, "/")
+	for i := 1; i < len(parts); i++ {
+		if parts[i] == "" {
+			continue
+		}
+		switch parts[i-1] {
+		case "organizations", "bootstrap":
+			parts[i] = "{org}"
+		case "chat_conversations":
+			parts[i] = "{conv}"
+		default:
+			if reUUIDSeg.MatchString(parts[i]) {
+				parts[i] = "{id}"
+			}
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+func upstreamErrorDetail(resp *http.Response) string {
+	var parts []string
+	// Extract structured JSON error fields only; never echo arbitrary HTML or plain-text bodies.
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	if resp.Body != nil && !strings.HasPrefix(ct, "text/html") {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		trimmed := bytes.TrimSpace(body)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			var payload struct {
+				Error struct {
+					Type      string `json:"type"`
+					ErrorType string `json:"error_type"`
+					Message   string `json:"message"`
+				} `json:"error"`
+				Detail  string `json:"detail"`
+				Message string `json:"message"`
+			}
+			if json.Unmarshal(trimmed, &payload) == nil {
+				errType := sanitizeDiag(payload.Error.Type, 64)
+				if errType == "" {
+					errType = sanitizeDiag(payload.Error.ErrorType, 64)
+				}
+				errMsg := sanitizeDiag(payload.Error.Message, 180)
+				if errMsg == "" {
+					errMsg = sanitizeDiag(payload.Detail, 180)
+				}
+				if errMsg == "" {
+					errMsg = sanitizeDiag(payload.Message, 180)
+				}
+				switch {
+				case errType != "" && errMsg != "":
+					parts = append(parts, errType+": "+errMsg)
+				case errType != "":
+					parts = append(parts, errType)
+				case errMsg != "":
+					parts = append(parts, errMsg)
+				}
+			}
+		}
+	}
+	for _, h := range []struct{ key, label string }{
+		{"Cf-Mitigated", "cf-mitigated"},
+		{"Cf-Ray", "cf-ray"},
+		{"Server", "server"},
+	} {
+		if v := sanitizeDiag(resp.Header.Get(h.key), 64); v != "" {
+			parts = append(parts, h.label+"="+v)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func sanitizeTransportError(err error) string {
+	if err == nil {
+		return ""
+	}
+	return sanitizeDiag(err.Error(), 180)
+}
 
 type credentials struct {
 	Key string `json:"key"`
@@ -129,6 +253,7 @@ func newClient(base, proxy string, auth credentials) (*client, error) {
 		tlsclient.WithTimeoutSeconds(300), tlsclient.WithClientProfile(profiles.Chrome_152),
 		tlsclient.WithCookieJar(tlsclient.NewCookieJar()), tlsclient.WithNotFollowRedirects(),
 	}
+	proxy = strings.TrimSpace(proxy)
 	if proxy != "" && proxy != "direct" {
 		p, e := url.Parse(proxy)
 		if e != nil || p.Host == "" || (p.Scheme != "http" && p.Scheme != "https" && p.Scheme != "socks5" && p.Scheme != "socks5h") {
@@ -138,7 +263,11 @@ func newClient(base, proxy string, auth credentials) (*client, error) {
 	}
 	h, e := tlsclient.NewHttpClient(tlsclient.NewNoopLogger(), opts...)
 	if e != nil {
-		return nil, &apiError{Status: 502, Message: "Could not initialize browser transport"}
+		msg := "Could not initialize browser transport"
+		if detail := sanitizeTransportError(e); detail != "" {
+			msg += " (" + detail + ")"
+		}
+		return nil, &apiError{Status: 502, Message: msg}
 	}
 	// Organization cookies are hints, not validated identifiers: query the account instead.
 	return &client{http: h, base: strings.TrimRight(base, "/"), cookie: cookie, orgLock: make(chan struct{}, 1), guard: &accountGuard{slot: make(chan struct{}, 1)}, conversations: make(map[string]*conversation)}, nil
@@ -182,21 +311,30 @@ func (c *client) request(ctx context.Context, method, path string, body any, ref
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, &apiError{Status: 502, Message: "Claude web request failed; check connection and proxy"}
+		msg := fmt.Sprintf("Claude web request failed on %s %s", method, safeEndpointPath(path))
+		if detail := sanitizeTransportError(e); detail != "" {
+			msg += ": " + detail
+		} else {
+			msg += "; check connection and proxy"
+		}
+		return nil, &apiError{Status: 502, Message: msg}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
-		// The status is sufficient. Do not wait for an error page to finish
-		// streaming before protecting the account or reporting the restriction.
 		status := resp.StatusCode
 		if status < 400 {
 			status = 502
 		}
+		detail := upstreamErrorDetail(resp)
 		retry := c.guard.observe(status, resp.Header.Get("Retry-After"))
 		if status == 401 || status == 403 {
 			c.invalidateCatalog()
 		}
-		return nil, &apiError{Status: status, Message: fmt.Sprintf("Claude web returned HTTP %d", resp.StatusCode), RetryAfter: retry}
+		msg := fmt.Sprintf("Claude web returned HTTP %d on %s %s", resp.StatusCode, method, safeEndpointPath(path))
+		if detail != "" {
+			msg += " (" + detail + ")"
+		}
+		return nil, &apiError{Status: status, Message: msg, RetryAfter: retry}
 	}
 	return resp, nil
 }
@@ -662,6 +800,7 @@ func (c *client) complete(ctx context.Context, p completion, head func(), emit f
 			Error struct {
 				Type      string `json:"type"`
 				ErrorType string `json:"error_type"`
+				Message   string `json:"message"`
 			} `json:"error"`
 			MessageLimit *struct {
 				Type    string `json:"type"`
@@ -687,7 +826,18 @@ func (c *client) complete(ctx context.Context, p completion, head func(), emit f
 			case "permission_error":
 				status = 403
 			}
-			return &apiError{Status: status, Message: "Claude stream reported an upstream error", RetryAfter: c.guard.observe(status, "")}
+			msg := "Claude stream reported an upstream error"
+			errType := sanitizeDiag(typ, 64)
+			errMsg := sanitizeDiag(event.Error.Message, 180)
+			switch {
+			case errType != "" && errMsg != "":
+				msg += " (" + errType + ": " + errMsg + ")"
+			case errType != "":
+				msg += " (" + errType + ")"
+			case errMsg != "":
+				msg += " (" + errMsg + ")"
+			}
+			return &apiError{Status: status, Message: msg, RetryAfter: c.guard.observe(status, "")}
 		}
 		if event.Type == "message_limit" && event.MessageLimit != nil {
 			if w5h, ok := event.MessageLimit.Windows["5h"]; ok {

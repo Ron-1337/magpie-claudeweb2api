@@ -56,19 +56,65 @@ export default {
       return digest(session ?? cookie);
     };
 
-    const command = (method, auth, extra = {}) => {
-      if (auth?.type !== 'api' || typeof auth.key !== 'string') throw new BackendError('Sign in with a Claude sessionKey or Cookie', 401);
-      // The Go transport does not use the host's Bun fetch proxy routing.
-      return { method, auth: { key: auth.key }, origin, proxy: options.proxy ?? 'direct', ...extra };
+    const isLoopbackOrigin = ['localhost', '127.0.0.1', '[::1]'].includes(upstream.hostname);
+    const redactText = value => String(value ?? '')
+      .replace(/:\/\/[^\s/@]+@/g, '://***@')
+      .replace(/(sessionKey\s*=\s*)[^;\s,"']+/gi, '$1[REDACTED]')
+      .replace(/sk-ant-[A-Za-z0-9_-]+/g, 'sk-ant-[REDACTED]');
+    const redactProxy = proxy => (!proxy || proxy === 'direct' ? 'direct' : redactText(proxy));
+    const log = (level, message) => {
+      try {
+        const res = input?.client?.app?.log?.({
+          body: { service: PROVIDER, level, message: redactText(message) },
+        });
+        if (res && typeof res.catch === 'function') res.catch(() => {});
+      } catch {
+        // Logging must never break request execution.
+      }
+    };
+    const logFailure = (action, proxy, error) => {
+      const status = typeof error?.status === 'number' ? error.status : 502;
+      const detail = error instanceof Error ? error.message : String(error ?? 'unknown error');
+      const level = status >= 500 ? 'error' : 'warn';
+      log(level, `${action} failed (HTTP ${status}, proxy=${redactProxy(proxy)}): ${detail}`);
     };
 
-    const probeCatalog = async (auth, { fresh = false, signal } = {}) => {
+    const resolveProxy = async () => {
+      const configured = typeof options.proxy === 'string' ? options.proxy.trim() : '';
+      if (configured) return configured;
+      if (typeof input?.magpie?.proxy === 'function') {
+        try {
+          const resolved = await input.magpie.proxy(origin);
+          if (typeof resolved === 'string' && resolved.trim()) return resolved.trim();
+          return 'direct';
+        } catch (error) {
+          log('warn', `magpie.proxy lookup failed: ${error instanceof Error ? error.message : String(error)}`);
+          return 'direct';
+        }
+      }
+      if (!isLoopbackOrigin) {
+        const envProxy = upstream.protocol === 'http:'
+          ? (process.env.MAGPIE_HTTP_PROXY || process.env.MAGPIE_http_proxy || process.env.MAGPIE_ALL_PROXY || process.env.MAGPIE_all_proxy || '')
+          : (process.env.MAGPIE_HTTPS_PROXY || process.env.MAGPIE_https_proxy || process.env.MAGPIE_ALL_PROXY || process.env.MAGPIE_all_proxy || '');
+        if (envProxy.trim()) return envProxy.trim();
+      }
+      return 'direct';
+    };
+
+    const command = async (method, auth, extra = {}) => {
+      if (auth?.type !== 'api' || typeof auth.key !== 'string') throw new BackendError('Sign in with a Claude sessionKey or Cookie', 401);
+      const proxy = await resolveProxy();
+      return { method, auth: { key: auth.key }, origin, proxy, ...extra };
+    };
+
+    const probeCatalog = async (auth, { fresh = false, signal, action = 'catalog' } = {}) => {
       if (auth?.type !== 'api' || typeof auth.key !== 'string' || !auth.key.trim()) {
         throw new BackendError('Sign in with a Claude sessionKey or Cookie', 401);
       }
       const owner = sessionOwner(auth.key);
+      const cmd = await command('catalog', auth, { fresh: Boolean(fresh) });
       try {
-        const cat = await bridge.call(command('catalog', auth, { fresh: Boolean(fresh) }), signal);
+        const cat = await bridge.call(cmd, signal);
         const email = typeof cat?.email === 'string' ? cat.email.trim() : '';
         const plan = typeof cat?.plan === 'string' && cat.plan ? cat.plan : 'Claude Web';
         const tier = typeof cat?.tier === 'string' && cat.tier ? cat.tier : 'unknown';
@@ -76,6 +122,7 @@ export default {
         usageStore.recordPlan(owner, plan, tier);
         return { email, plan, tier, models };
       } catch (error) {
+        if (!signal?.aborted) logFailure(action, cmd.proxy, error);
         if (error instanceof BackendError && error.status === 403) error.signIn = 'expired';
         throw error;
       }
@@ -113,7 +160,7 @@ export default {
             if (!key) return { type: 'failed', error: 'Provide a Claude sessionKey or full Cookie' };
             if (/[\r\n]/.test(key)) return { type: 'failed', error: 'Cookie must be a single line' };
             try {
-              const cat = await probeCatalog({ type: 'api', key }, { fresh: true, signal: ctx?.signal });
+              const cat = await probeCatalog({ type: 'api', key }, { fresh: true, signal: ctx?.signal, action: 'sign-in' });
               const metadata = {};
               if (cat.email) metadata.email = cat.email;
               if (cat.plan) metadata.plan = cat.plan;
@@ -130,6 +177,7 @@ export default {
             apiKey: 'managed-locally',
             async fetch(url, init = {}) {
               let source;
+              let resolvedProxy = 'direct';
               try {
                 if (new URL(url).pathname !== '/v1/messages' || (init.method ?? 'POST').toUpperCase() !== 'POST') throw new BackendError('This provider serves Anthropic Messages only', 400);
                 const p = prepare(init.body, options);
@@ -141,7 +189,8 @@ export default {
                 if (authOwner) {
                   p.onMessageLimit = limit => usageStore.recordQuota(authOwner, limit);
                 }
-                const cmd = command('complete', auth, { completion: p.completion });
+                const cmd = await command('complete', auth, { completion: p.completion });
+                resolvedProxy = cmd.proxy;
                 const id = p.completion.conversation_id;
                 let backendId = id;
                 let owner;
@@ -194,6 +243,7 @@ export default {
               } catch (error) {
                 source?.close();
                 if (init.signal?.aborted) throw init.signal.reason ?? error;
+                logFailure('request', resolvedProxy, error);
                 const headers = { 'cache-control': 'no-store' };
                 if (error.retryAfter) headers['retry-after'] = error.retryAfter;
                 if (error.signIn === 'expired') headers['x-magpie-sign-in'] = 'expired';
@@ -210,7 +260,7 @@ export default {
           const owner = sessionOwner(auth.key);
           const quotaWindows = usageStore.buildQuotaWindows(owner);
           try {
-            const cat = await probeCatalog(auth, { fresh: true, signal });
+            const cat = await probeCatalog(auth, { fresh: true, signal, action: 'usage' });
             return {
               plan: cat.plan,
               ...(cat.email ? { user: cat.email } : {}),
@@ -224,26 +274,31 @@ export default {
             if (signal?.aborted) throw signal.reason ?? error;
             const status = error?.status;
             const plan = usageStore.getPlan(owner);
+            const detail = error instanceof BackendError && error.message ? error.message : '';
             if (status === 401 || status === 403) {
+              const reason = detail
+                ? (detail.includes(String(status)) ? detail : `HTTP ${status}: ${detail}`)
+                : `HTTP ${status}`;
               return {
                 plan,
-                error: `Sign-in has expired or been refused (HTTP ${status}); please sign in again`,
+                error: `Sign-in has expired or been refused (${reason}); please sign in again`,
                 signIn: 'expired',
               };
             }
             if (status === 429) {
               const wait = error.retryAfter ? ` (retry after ${error.retryAfter}s)` : '';
+              const extra = detail && !detail.startsWith('Claude web returned HTTP 429') ? `: ${detail}` : (detail.includes('(') ? ` ${detail.slice(detail.indexOf('('))}` : '');
               return {
                 plan,
                 ...(quotaWindows.length ? { windows: quotaWindows } : {}),
-                error: `Claude account is rate limited (HTTP 429)${wait}`,
+                error: `Claude account is rate limited (HTTP 429)${wait}${extra}`,
                 signIn: 'kept',
               };
             }
             return {
               plan,
               ...(quotaWindows.length ? { windows: quotaWindows } : {}),
-              error: error instanceof BackendError ? error.message : 'Credential check failed',
+              error: detail || 'Credential check failed',
               signIn: 'kept',
             };
           }
@@ -253,7 +308,7 @@ export default {
         id: PROVIDER,
         async models(provider, { auth, signal, refresh } = {}) {
           if (!auth) return provider.models;
-          const cat = await probeCatalog(auth, { fresh: Boolean(refresh), signal });
+          const cat = await probeCatalog(auth, { fresh: Boolean(refresh), signal, action: 'models' });
           return Object.fromEntries(cat.models.map(m => [m.id, {
             id: m.id,
             name: m.name || m.id,

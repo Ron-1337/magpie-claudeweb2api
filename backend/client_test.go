@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -538,5 +541,188 @@ func TestAccountEmailFromAccountAPIAndOrgFallback(t *testing.T) {
 
 	if got := extractEmailFromOrgName("Team Workspace"); got != "" {
 		t.Fatalf("expected empty email for non-email org name, got %q", got)
+	}
+}
+
+func TestUpstreamErrorDiagnosticsAndRedaction(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cookie := r.Header.Get("Cookie")
+		switch {
+		case strings.Contains(cookie, "sessionKey=cf-503"):
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cf-Mitigated", "challenge")
+			w.Header().Set("Cf-Ray", "9abc1234-TPE")
+			w.Header().Set("Server", "cloudflare")
+			w.WriteHeader(503)
+			fmt.Fprint(w, "<html><body>raw-html-must-not-appear</body></html>")
+		case strings.Contains(cookie, "sessionKey=json-403"):
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cf-Ray", "9def5678-LAX")
+			w.WriteHeader(403)
+			fmt.Fprint(w, `{"error":{"type":"permission_error","message":"Denied for sk-ant-sid01-VERYSECRET and sessionKey=raw-cookie-val"}}`)
+		default:
+			w.WriteHeader(500)
+			fmt.Fprint(w, "plain-text-must-not-leak")
+		}
+	}))
+	defer server.Close()
+
+	// 1. Cloudflare 503 includes safe headers + endpoint, excludes raw HTML body.
+	c503, _ := newClient(server.URL, "", credentials{Key: "cf-503"})
+	defer c503.http.CloseIdleConnections()
+	_, err := c503.accountCatalog(context.Background(), true)
+	if err == nil {
+		t.Fatal("expected 503 error")
+	}
+	msg := err.Error()
+	for _, want := range []string{"HTTP 503", "GET /api/organizations", "cf-mitigated=challenge", "cf-ray=9abc1234-TPE", "server=cloudflare"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("expected %q in error %q", want, msg)
+		}
+	}
+	if strings.Contains(msg, "raw-html-must-not-appear") {
+		t.Fatalf("HTML leaked into error: %q", msg)
+	}
+
+	// 2. JSON 403 includes structured type/message + cf-ray, redacts tokens/cookies.
+	c403, _ := newClient(server.URL, "", credentials{Key: "json-403"})
+	defer c403.http.CloseIdleConnections()
+	_, err = c403.accountCatalog(context.Background(), true)
+	if err == nil {
+		t.Fatal("expected 403 error")
+	}
+	msg = err.Error()
+	for _, want := range []string{"HTTP 403", "permission_error", "sk-ant-[REDACTED]", "sessionKey=[REDACTED]", "cf-ray=9def5678-LAX"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("expected %q in error %q", want, msg)
+		}
+	}
+	if strings.Contains(msg, "VERYSECRET") || strings.Contains(msg, "raw-cookie-val") {
+		t.Fatalf("secret leaked into error: %q", msg)
+	}
+
+	// 3. Plain-text 500 body is never echoed.
+	c500, _ := newClient(server.URL, "", credentials{Key: "plain-500"})
+	defer c500.http.CloseIdleConnections()
+	_, err = c500.accountCatalog(context.Background(), true)
+	if err == nil || strings.Contains(err.Error(), "plain-text-must-not-leak") || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("unexpected plain-text error: %v", err)
+	}
+
+	// 4. Transport failure with proxy credentials never leaks proxy password.
+	cBadProxy, err := newClient(server.URL, "http://magpie:super-secret-pass@127.0.0.1:9", credentials{Key: "any"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cBadProxy.http.CloseIdleConnections()
+	_, err = cBadProxy.accountCatalog(context.Background(), true)
+	if err == nil {
+		t.Fatal("expected transport error for unreachable proxy")
+	}
+	if strings.Contains(err.Error(), "super-secret-pass") {
+		t.Fatalf("proxy password leaked into transport error: %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "GET /api/organizations") {
+		t.Fatalf("expected endpoint path in transport error: %q", err.Error())
+	}
+}
+
+func startTestConnectProxy(t *testing.T, expectedUser, expectedPass string) (string, *atomic.Int32) {
+	t.Helper()
+	var hits atomic.Int32
+	expectedAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte(expectedUser+":"+expectedPass))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				if req.Method != http.MethodConnect {
+					_, _ = c.Write([]byte("HTTP/1.1 405 Method Not Allowed\r\n\r\n"))
+					return
+				}
+				if req.Header.Get("Proxy-Authorization") != expectedAuth {
+					_, _ = c.Write([]byte("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"))
+					return
+				}
+				hits.Add(1)
+				up, err := net.DialTimeout("tcp", req.Host, 3*time.Second)
+				if err != nil {
+					_, _ = c.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
+					return
+				}
+				defer up.Close()
+				_, _ = c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+				done := make(chan struct{}, 2)
+				go func() { _, _ = io.Copy(up, br); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(c, up); done <- struct{}{} }()
+				<-done
+			}(conn)
+		}
+	}()
+	return ln.Addr().String(), &hits
+}
+
+func TestHTTPConnectProxyWithBasicAuth(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/organizations":
+			fmt.Fprint(w, `[{"uuid":"org-1","analytics_subscription_plan":"claude_free","capabilities":["chat"]}]`)
+		case r.URL.Path == "/api/account":
+			fmt.Fprint(w, `{"email_address":"proxy.user@example.com"}`)
+		case strings.HasSuffix(r.URL.Path, "/model_selector/chat"):
+			fmt.Fprint(w, `{"model_selector_config":[{"id":"chat","models":[{"id":"claude-sonnet-5-6","name":"Sonnet 5.6"}]}]}`)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+
+	proxyAddr, hits := startTestConnectProxy(t, "magpie", "bridge-secret-123")
+
+	c, err := newClient(server.URL, "http://magpie:bridge-secret-123@"+proxyAddr, credentials{Key: "proxy-acc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.http.CloseIdleConnections()
+
+	cat, err := c.accountCatalog(context.Background(), true)
+	if err != nil {
+		t.Fatalf("catalog via CONNECT proxy failed: %v", err)
+	}
+	if cat.Email != "proxy.user@example.com" || cat.Plan != "Claude Free" || len(cat.Models) != 1 {
+		t.Fatalf("unexpected catalog via proxy: %+v", cat)
+	}
+	if hits.Load() == 0 {
+		t.Fatal("expected request to traverse CONNECT proxy")
+	}
+
+	// Wrong proxy credentials must fail with 502 and never leak password.
+	cBad, err := newClient(server.URL, "http://magpie:wrong-secret-456@"+proxyAddr, credentials{Key: "proxy-acc-bad"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cBad.http.CloseIdleConnections()
+	_, err = cBad.accountCatalog(context.Background(), true)
+	if err == nil {
+		t.Fatal("expected 407 proxy auth failure")
+	}
+	if strings.Contains(err.Error(), "wrong-secret-456") {
+		t.Fatalf("wrong proxy password leaked: %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "407") {
+		t.Fatalf("expected 407 status in proxy error: %q", err.Error())
 	}
 }

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import { once } from 'node:events';
 import { fork } from 'node:child_process';
 
@@ -325,6 +326,195 @@ test('passive message_limit capture populates 5h/7d windows and active_flags rep
   assert.equal(restrictedUsage.signIn, 'kept');
   assert.match(restrictedUsage.error, /429/);
   assert.match(restrictedUsage.error, /retry after/i);
+
+  await stop();
+  assert.equal(host.exitCode, 0);
+});
+
+async function startConnectProxy(user, pass) {
+  let hits = 0;
+  const expectedAuth = `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}`;
+  const proxyServer = http.createServer((_req, res) => {
+    res.writeHead(405);
+    res.end();
+  });
+  proxyServer.on('connect', (req, clientSocket, head) => {
+    if (req.headers['proxy-authorization'] !== expectedAuth) {
+      clientSocket.write('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n');
+      clientSocket.destroy();
+      return;
+    }
+    hits++;
+    const [host, portStr] = req.url.split(':');
+    const upstream = net.connect(Number(portStr), host, () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head?.length) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    upstream.on('error', () => {
+      clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+      clientSocket.destroy();
+    });
+    clientSocket.on('error', () => upstream.destroy());
+  });
+  proxyServer.listen(0, '127.0.0.1');
+  await once(proxyServer, 'listening');
+  const { port } = proxyServer.address();
+  return {
+    url: `http://${user}:${pass}@127.0.0.1:${port}`,
+    get hits() { return hits; },
+    async close() {
+      proxyServer.closeAllConnections();
+      await new Promise(resolve => proxyServer.close(resolve));
+    },
+  };
+}
+
+test('Magpie per-request proxy routing works end-to-end and logs sanitized error diagnostics', { timeout: 30_000 }, async t => {
+  const proxyA = await startConnectProxy('magpie', 'secret-alpha-111');
+  const proxyB = await startConnectProxy('magpie', 'secret-beta-222');
+
+  const server = http.createServer((req, res) => {
+    const cookie = req.headers.cookie ?? '';
+    const session = cookie.match(/sessionKey=([^;\s]+)/)?.[1] ?? '';
+    if (session === 'acc-503') {
+      res.writeHead(503, {
+        'content-type': 'text/html; charset=utf-8',
+        'cf-mitigated': 'challenge',
+        'cf-ray': '9deadbeef-TPE',
+        server: 'cloudflare',
+      });
+      return res.end('<html><body>challenge-html-should-not-leak</body></html>');
+    }
+    if (req.url === '/api/organizations') {
+      return res.end(JSON.stringify([{ uuid: 'org-1', analytics_subscription_plan: 'claude_free', capabilities: ['chat'] }]));
+    }
+    if (req.url === '/api/account') {
+      return res.end(JSON.stringify({ email_address: `${session}@example.com` }));
+    }
+    if (req.url === '/api/organizations/org-1/model_selector/chat') {
+      return res.end(JSON.stringify({
+        model_selector_config: [{ id: 'chat', models: [{ id: 'claude-sonnet-5-6', name: 'Sonnet 5.6' }] }],
+      }));
+    }
+    if (req.method === 'DELETE') {
+      res.writeHead(204);
+      return res.end();
+    }
+    if (req.url.endsWith('/chat_conversations')) return res.end('{"uuid":"conv-p"}');
+    if (req.url.endsWith('/completion')) {
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write('event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}\n\n');
+        res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+
+  const host = fork(new URL('./fixtures/plugin-host.mjs', import.meta.url), [], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  let sequence = 0;
+  const pending = new Map();
+  host.on('message', ({ id, result, error }) => {
+    const task = pending.get(id);
+    if (!task) return;
+    pending.delete(id);
+    if (error) task.reject(new Error(error));
+    else task.resolve(result);
+  });
+  const fail = error => { for (const task of pending.values()) task.reject(error); pending.clear(); };
+  host.on('error', fail);
+  host.on('exit', () => fail(new Error('Test plugin host exited')));
+  const rpc = (action, value) => new Promise((resolve, reject) => {
+    const id = ++sequence;
+    pending.set(id, { resolve, reject });
+    host.send({ id, action, value }, error => { if (error) { pending.delete(id); reject(error); } });
+  });
+  const stop = async () => {
+    if (host.exitCode !== null || host.signalCode !== null) return;
+    const exited = once(host, 'exit');
+    host.send({ action: 'exit' });
+    await exited;
+  };
+  t.after(async () => {
+    await stop();
+    await proxyA.close();
+    await proxyB.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+
+  // Load with NO options.proxy, simulating Magpie's real input.magpie.proxy + input.client.app.log.
+  await rpc('load', { useMagpieHost: true, origin: `http://127.0.0.1:${server.address().port}`, persistUsageCache: false });
+
+  // 1. Account 1 uses Magpie proxyA during sign-in & fetch.
+  await rpc('setHostProxy', { proxy: proxyA.url });
+  const signInA = await rpc('authorize', { inputs: { cookie: 'acc-alpha' } });
+  assert.equal(signInA.type, 'success');
+  assert.equal(signInA.metadata.email, 'acc-alpha@example.com');
+  assert.ok(proxyA.hits > 0, 'sign-in should traverse Magpie proxyA');
+  assert.equal(proxyB.hits, 0);
+
+  const hitsAAfterSignIn = proxyA.hits;
+  const fetchA = await rpc('fetch', {
+    url: 'https://claude-web.invalid/v1/messages',
+    init: { method: 'POST', body: JSON.stringify({ model: 'claude-sonnet-5-6', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] }) },
+    auth: { type: 'api', key: 'acc-alpha' },
+  });
+  assert.equal(fetchA.status, 200);
+  assert.equal(proxyB.hits, 0);
+
+  // 2. Switching Magpie proxy to proxyB routes Account 2 through proxyB instead of freezing proxyA.
+  await rpc('setHostProxy', { proxy: proxyB.url });
+  const signInB = await rpc('authorize', { inputs: { cookie: 'acc-beta' } });
+  assert.equal(signInB.type, 'success');
+  assert.ok(proxyB.hits > 0, 'account 2 should traverse Magpie proxyB');
+  assert.equal(proxyA.hits, hitsAAfterSignIn);
+
+  // 3. Clearing Magpie proxy routes directly without hitting proxyA or proxyB.
+  const hitsBBeforeDirect = proxyB.hits;
+  await rpc('setHostProxy', { proxy: '' });
+  const usageDirect = await rpc('usage', { auth: { type: 'api', key: 'acc-direct' } });
+  assert.equal(usageDirect.signIn, 'renewed');
+  assert.equal(proxyA.hits, hitsAAfterSignIn);
+  assert.equal(proxyB.hits, hitsBBeforeDirect);
+
+  // 4. Explicit options.proxy overrides Magpie proxy.
+  await rpc('setHostProxy', { proxy: proxyB.url });
+  const usageOverride = await rpc('usage', { auth: { type: 'api', key: 'acc-override' }, proxy: proxyA.url });
+  assert.equal(usageOverride.signIn, 'renewed');
+  assert.ok(proxyA.hits > hitsAAfterSignIn, 'explicit options.proxy should override magpie.proxy');
+  assert.equal(proxyB.hits, hitsBBeforeDirect);
+
+  // Clear explicit override, restore host proxyA, and trigger upstream 503 during sign-in.
+  await rpc('setHostProxy', { proxy: proxyA.url });
+  const failed503 = await rpc('authorize', { inputs: { cookie: 'acc-503' }, proxy: undefined });
+  assert.equal(failed503.type, 'failed');
+  assert.match(failed503.error, /HTTP 503/);
+  assert.match(failed503.error, /GET \/api\/organizations/);
+  assert.match(failed503.error, /cf-mitigated=challenge/);
+  assert.match(failed503.error, /cf-ray=9deadbeef-TPE/);
+  assert.match(failed503.error, /server=cloudflare/);
+  assert.equal(failed503.error.includes('challenge-html-should-not-leak'), false);
+  assert.equal(failed503.error.includes('secret-alpha-111'), false);
+
+  const logs = await rpc('logs', {});
+  assert.ok(logs.length >= 1, 'expected structured host log for sign-in failure');
+  const entry = logs.find(l => l.message.includes('sign-in failed'));
+  assert.ok(entry, `expected sign-in failed log entry, got ${JSON.stringify(logs)}`);
+  assert.equal(entry.service, 'claude-web');
+  assert.equal(entry.level, 'error');
+  assert.match(entry.message, /HTTP 503/);
+  assert.match(entry.message, /cf-ray=9deadbeef-TPE/);
+  assert.match(entry.message, /proxy=http:\/\/\*\*\*@127\.0\.0\.1:/);
+  assert.equal(entry.message.includes('secret-alpha-111'), false);
+  assert.equal(entry.message.includes('acc-503'), false);
 
   await stop();
   assert.equal(host.exitCode, 0);

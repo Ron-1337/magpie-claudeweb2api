@@ -12,7 +12,9 @@
 
 ## 当前状态
 
-当前版本 **0.2.1**（个人维护分支 `Ron-1337/magpie-claudeweb2api`），在原版基础上新增了：
+当前版本 **0.2.2**（个人维护分支 `Ron-1337/magpie-claudeweb2api`），在原版基础上新增了：
+- **原生继承 Magpie 代理配置**：自动通过 `magpie.proxy(origin)` 读取当前账号代理、Provider 默认代理或 Magpie 全局代理并按请求传入 Go 传输层（无需额外填写插件 `options.proxy`，显式配置 `options.proxy` 时仍可覆盖）；
+- **脱敏错误诊断与宿主日志**：上游非 2xx / 代理连接失败 / SSE 错误返回包含端点、Cloudflare 头（`cf-mitigated` / `cf-ray` / `server`）和结构化 JSON 错误详情的脱敏报错，并通过 `client.app.log` 写入 Magpie 服务日志（严格过滤 Cookie、Token、代理密码与原始 HTML）；
 - **邮箱自动命名与账号去重**：登录时实时校验 Cookie 并读取 Claude 账号邮箱与套餐，Magpie 账号列表直接显示邮箱（替代默认 `API Key xxxx`），同邮箱重新登录自动覆盖去重；
 - **去二进制化分发**：Git 仓库不再提交 6 个平台大体积二进制，改为 GitHub Actions 在打 `v*` 标签时自动编译并发布到对应 Release，插件首次启动时仅按当前系统架构下载单个二进制并做 SHA-256 校验；
 - **账号套餐自动识别**：解析 `/api/organizations` 自动区分 `Claude Free` / `Claude Pro` / `Claude Max (5x/20x)` / `Claude Team` / `Claude Enterprise`；
@@ -66,7 +68,7 @@ magpie plugin add /absolute/path/to/magpie-claudeweb2api
 
 | 选项 | 说明 |
 | --- | --- |
-| `proxy` | 默认直连；需要代理时填写代理 URL，`direct` 表示直连 |
+| `proxy` | 可选覆盖项；留空时自动继承 Magpie 的账号代理 → Provider 默认代理 → 全局代理（均未配置或设为直连时走直连）；显式填写代理 URL 或 `"direct"` 时优先使用该值 |
 | `releaseMirror` | 可选，GitHub Release 二进制下载镜像前缀（如 `https://gh-proxy.com/`），默认直连并自动复用 Magpie 代理 |
 | `persistUsageCache` | 是否将脱敏的 5h/7d 额度与套餐快照缓存到本机 `usage-cache.json`（默认 `true`，仅存 `sha256(sessionKey)`，不含任何凭据） |
 | `effort` | 网页请求的思考强度选项，默认 `medium` |
@@ -74,7 +76,7 @@ magpie plugin add /absolute/path/to/magpie-claudeweb2api
 | `contextLimit` / `outputLimit` | 向 Magpie 声明的规划上限，不代表账号的真实套餐限制 |
 | `origin` | 默认 `https://claude.ai`；修改后会把 Cookie 发送到该地址，仅用于受信任的目标或本地测试 |
 
-代理是访问 Claude 时使用的网络中转。比如代理软件的 HTTP 监听地址为 `127.0.0.1:7890`，可添加：
+默认情况下，直接复用你在 Magpie 中配置的**账号代理 / Provider 默认代理 / 全局代理**（SOCKS5、HTTP、HTTPS 均可自动生效）。仅当需要为本插件单独强制指定或覆写代理（或强制直连 `"direct"`）时，再在插件 Options 中配置 `proxy`：
 
 ```json
 {
@@ -82,7 +84,7 @@ magpie plugin add /absolute/path/to/magpie-claudeweb2api
 }
 ```
 
-端口以你的代理软件设置为准。**Go 后端不会自动继承 Magpie 的全局或账号代理。** 能直接访问 Claude 时，`proxy` 留空即可。
+如果未在插件 Options 中填写 `proxy`，插件会在每次登录、模型刷新、验活和对话请求时实时查询 Magpie 当前作用域的有效代理。
 
 ## 功能与限制
 

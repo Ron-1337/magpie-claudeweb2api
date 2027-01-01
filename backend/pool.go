@@ -22,6 +22,10 @@ type clientPool struct {
 }
 
 func (p *clientPool) acquire(origin, proxy string, auth credentials) (*client, func(), error) {
+	proxy = strings.TrimSpace(proxy)
+	if proxy == "" {
+		proxy = "direct"
+	}
 	key := sha256.Sum256([]byte(origin + "\x00" + proxy + "\x00" + auth.Key))
 	p.mu.Lock()
 	defer p.mu.Unlock()
