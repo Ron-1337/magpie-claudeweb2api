@@ -412,7 +412,9 @@ export async function* translate(source, p) {
     }
   };
   let serverToolOpen = null;
+  let ignoredNativeBlock = false;
   let lastServerToolId = '';
+  let webSearchRequests = 0;
   const normalizeSearchResults = rawContent => {
     if (!Array.isArray(rawContent)) return [];
     const results = [];
@@ -442,14 +444,14 @@ export async function* translate(source, p) {
       throw new BackendError(`Claude stream reported ${type === 'rate_limit_error' ? 'a rate limit' : type === 'authentication_error' ? 'expired authentication' : 'an upstream error'}`, status);
     }
     if (event.type === 'content_block_start' && (event.content_block?.type === 'tool_use' || event.content_block?.type === 'server_tool_use')) {
-      if (!p.webSearch) throw new BackendError('Native web tool calls are not supported');
       const name = typeof event.content_block.name === 'string' ? event.content_block.name : '';
-      if (name === 'web_search' || name === 'web_fetch') {
+      if (p.webSearch && (name === 'web_search' || name === 'web_fetch')) {
         if (textOpen) { flushTextBlock(); yield { type: 'content_block_stop', index: index++ }; textOpen = false; }
         const toolId = typeof event.content_block.id === 'string' && event.content_block.id
           ? event.content_block.id
           : 'srvtoolu_' + randomUUID().replaceAll('-', '');
         lastServerToolId = toolId;
+        if (name === 'web_search') webSearchRequests++;
         serverToolOpen = { id: toolId, name, partialJson: '' };
         yield { type: 'content_block_start', index, content_block: { type: 'server_tool_use', id: toolId, name, input: {} } };
         if (object(event.content_block.input) && Object.keys(event.content_block.input).length > 0) {
@@ -457,8 +459,16 @@ export async function* translate(source, p) {
           serverToolOpen.partialJson = initial;
           yield { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: initial } };
         }
+      } else {
+        // Ignore unrequested native Claude web tool blocks (e.g. autonomous web_search,
+        // artifacts, repl) instead of aborting the whole response with HTTP 502.
+        ignoredNativeBlock = true;
       }
       continue;
+    }
+    if (ignoredNativeBlock) {
+      if (event.type === 'content_block_stop') ignoredNativeBlock = false;
+      if (event.type === 'content_block_delta' || event.type === 'content_block_stop') continue;
     }
     if (event.type === 'content_block_delta' && event.delta?.type === 'input_json_delta' && serverToolOpen) {
       if (typeof event.delta.partial_json === 'string' && event.delta.partial_json) {
@@ -478,7 +488,10 @@ export async function* translate(source, p) {
       continue;
     }
     if (event.type === 'content_block_start' && (event.content_block?.type === 'tool_result' || event.content_block?.type === 'web_search_tool_result')) {
-      if (!p.webSearch) continue;
+      if (!p.webSearch) {
+        ignoredNativeBlock = true;
+        continue;
+      }
       if (textOpen) { flushTextBlock(); yield { type: 'content_block_stop', index: index++ }; textOpen = false; }
       const toolUseId = typeof event.content_block.tool_use_id === 'string' && event.content_block.tool_use_id
         ? event.content_block.tool_use_id
@@ -522,7 +535,11 @@ export async function* translate(source, p) {
   const reason = limited ? 'max_tokens' : matcher.matched ? 'stop_sequence' : upstreamReason === 'refusal' ? 'refusal' : calls ? 'tool_use' : upstreamReason;
   p.keepConversation = stopped && !limited && !matcher.matched;
   if (p.keepConversation) p.onAssistantCompleted?.(assistantBlocks);
-  yield { type: 'message_delta', delta: { stop_reason: reason, stop_sequence: reason === 'stop_sequence' ? matcher.matched : null }, usage: { output_tokens: Math.ceil(outputChars / 4) } };
+  const usage = {
+    output_tokens: Math.ceil(outputChars / 4),
+    ...(webSearchRequests > 0 ? { server_tool_use: { web_search_requests: webSearchRequests } } : {}),
+  };
+  yield { type: 'message_delta', delta: { stop_reason: reason, stop_sequence: reason === 'stop_sequence' ? matcher.matched : null }, usage };
   yield { type: 'message_stop' };
 }
 
@@ -547,7 +564,11 @@ export async function response(source, p, signal) {
           if (event.delta.type === 'text_delta') block.text += event.delta.text;
           else if (event.delta.type === 'input_json_delta') json.set(event.index, (json.get(event.index) ?? '') + event.delta.partial_json);
         }
-        if (event.type === 'message_delta') { Object.assign(message, event.delta); message.usage.output_tokens = event.usage.output_tokens; }
+        if (event.type === 'message_delta') {
+          Object.assign(message, event.delta);
+          message.usage.output_tokens = event.usage.output_tokens;
+          if (event.usage.server_tool_use) message.usage.server_tool_use = event.usage.server_tool_use;
+        }
       }
       for (const [i, value] of json) {
         try { blocks[i].input = value ? JSON.parse(value) : {}; } catch { blocks[i].input = {}; }

@@ -385,6 +385,7 @@ test('Anthropic web_search server tool enables web_search_v0 and translates SSE 
   assert.deepEqual(body.content[1].content, [{ type: 'web_search_result', url: 'https://example.com/news', title: 'Example News', page_age: '1d' }]);
   assert.equal(body.content[2].type, 'text');
   assert.equal(body.content[2].text, 'Here is the summary.');
+  assert.deepEqual(body.usage.server_tool_use, { web_search_requests: 1 });
 
   // Multi-turn history containing previous server_tool_use / web_search_tool_result blocks is accepted cleanly.
   const followUp = prepare(request({
@@ -396,4 +397,22 @@ test('Anthropic web_search server tool enables web_search_v0 and translates SSE 
     ],
   }));
   assert.equal(followUp.completion.history.length, 3);
+
+  // Unrequested native web tool blocks (when webSearch=false) are skipped cleanly instead of failing with 502.
+  const unrequestedSource = {
+    async *[Symbol.asyncIterator]() {
+      yield { event: 'data', data: { type: 'content_block_start', content_block: { type: 'tool_use', id: 'toolu_unreq', name: 'web_search', input: {} } } };
+      yield { event: 'data', data: { type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json: '{"query":"ignored"}' } } };
+      yield { event: 'data', data: { type: 'content_block_stop' } };
+      yield { event: 'data', data: { type: 'content_block_start', content_block: { type: 'tool_result', tool_use_id: 'toolu_unreq', name: 'web_search', content: [{ title: 'Ignored', url: 'https://ignored.example' }] } } };
+      yield { event: 'data', data: { type: 'content_block_stop' } };
+      yield { event: 'data', data: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Clean answer.' } } };
+      yield { event: 'data', data: { type: 'message_stop' } };
+    },
+    close() {},
+  };
+  const cleanBody = await (await response(unrequestedSource, plainReq)).json();
+  assert.equal(cleanBody.stop_reason, 'end_turn');
+  assert.deepEqual(cleanBody.content, [{ type: 'text', text: 'Clean answer.' }]);
+  assert.equal(cleanBody.usage.server_tool_use, undefined);
 });

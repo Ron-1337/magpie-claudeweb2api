@@ -490,6 +490,7 @@ test('A -> B -> A -> B account failover preserves each account conversation and 
 test('image input declares image capability, uploads via /api/{org}/upload, and sends only delta images on follow-up', { timeout: 30_000 }, async t => {
   let uploads = 0;
   const seenFiles = [];
+  const consumedFiles = new Set();
   const server = http.createServer((req, res) => {
     if (req.url === '/api/organizations') {
       return res.end(JSON.stringify([{ uuid: 'org-vis', analytics_subscription_plan: 'claude_free', capabilities: ['chat'] }]));
@@ -532,7 +533,15 @@ test('image input declares image capability, uploads via /api/{org}/upload, and 
       req.on('data', part => { body += part; });
       req.on('end', () => {
         const parsed = JSON.parse(body);
-        seenFiles.push(parsed.files ?? []);
+        const files = parsed.files ?? [];
+        for (const f of files) {
+          if (consumedFiles.has(f)) {
+            res.writeHead(404, { 'content-type': 'application/json' });
+            return res.end(JSON.stringify({ error: { type: 'not_found_error', message: "Couldn't open a file." } }));
+          }
+          consumedFiles.add(f);
+        }
+        seenFiles.push(files);
         res.setHeader('content-type', 'text/event-stream');
         res.end(`data: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'saw-' + seenFiles.length } })}\n\ndata: {"type":"message_stop"}\n\n`);
       });
@@ -625,6 +634,27 @@ test('image input declares image capability, uploads via /api/{org}/upload, and 
 
   assert.equal(uploads, 2);
   assert.deepEqual(seenFiles, [['vis-file-1'], [], ['vis-file-2']]);
+
+  // Turn 4: dynamic tool list expansion changes context_key and rebuilds the conversation;
+  // both historical images must be uploaded freshly (never reusing consumed file_uuids).
+  messages.push({ role: 'assistant', content: JSON.parse(r3.body).content[0].text }, { role: 'user', content: 'summarize both images' });
+  const r4 = await rpc('fetch', {
+    url: 'https://claude-web.invalid/v1/messages',
+    init: {
+      method: 'POST',
+      headers: { 'x-magpie-session': 'vis-sess' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-6',
+        max_tokens: 100,
+        tools: [{ name: 'Read', input_schema: { type: 'object', properties: { path: { type: 'string' } } } }],
+        messages,
+      }),
+    },
+    auth,
+  });
+  assert.equal(r4.status, 200);
+  assert.equal(uploads, 4);
+  assert.deepEqual(seenFiles[3], ['vis-file-3', 'vis-file-4']);
 
   await stop();
   assert.equal(host.exitCode, 0);

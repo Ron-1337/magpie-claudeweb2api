@@ -881,3 +881,133 @@ func TestWebSearchToolPassedOnlyWhenRequested(t *testing.T) {
 		t.Fatalf("expected web_search_v0 when WebSearch=true, got %+v", seenTools[1])
 	}
 }
+
+
+func TestImageFreshUploadOnRebuildAndRetryOn404(t *testing.T) {
+	var uploadSeq atomic.Int32
+	var convSeq atomic.Int32
+	var mu sync.Mutex
+	consumedFiles := map[string]bool{}
+	expireConv2Once := true
+	type seenCompletion struct {
+		conv   string
+		prompt string
+		files  []string
+	}
+	var seen []seenCompletion
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/organizations":
+			// First org is API-only; second org has chat capability and must be chosen.
+			fmt.Fprint(w, `[{"uuid":"org-api","capabilities":["api"]},{"uuid":"org-chat","capabilities":["chat"]}]`)
+		case r.Method == "POST" && r.URL.Path == "/api/org-chat/upload":
+			_, _ = io.Copy(io.Discard, r.Body)
+			id := fmt.Sprintf("fresh-file-%d", uploadSeq.Add(1))
+			fmt.Fprintf(w, `{"file_uuid":%q}`, id)
+		case r.Method == "POST" && r.URL.Path == "/api/organizations/org-chat/chat_conversations":
+			id := fmt.Sprintf("conv-%d", convSeq.Add(1))
+			fmt.Fprintf(w, `{"uuid":%q}`, id)
+		case r.Method == "DELETE":
+			w.WriteHeader(204)
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/completion"):
+			parts := strings.Split(r.URL.Path, "/")
+			convID := parts[len(parts)-2]
+			var body struct {
+				Prompt string   `json:"prompt"`
+				Files  []string `json:"files"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			for _, f := range body.Files {
+				if consumedFiles[f] {
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(404)
+					fmt.Fprint(w, `{"error":{"type":"not_found_error","message":"Couldn't open a file."}}`)
+					return
+				}
+			}
+			if convID == "conv-2" && len(body.Files) == 0 && expireConv2Once {
+				expireConv2Once = false
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(404)
+				fmt.Fprint(w, `{"error":{"type":"not_found_error","message":"Conversation not found"}}`)
+				return
+			}
+			for _, f := range body.Files {
+				consumedFiles[f] = true
+			}
+			seen = append(seen, seenCompletion{conv: convID, prompt: body.Prompt, files: body.Files})
+			mu.Unlock()
+			fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+
+	c, err := newClient(server.URL, "", credentials{Key: "img-404-acc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeClients([]*client{c})
+
+	img := imageAttachment{MediaType: "image/png", Data: base64.StdEncoding.EncodeToString([]byte("SAME-PNG-BYTES"))}
+
+	// Turn 1: uploads fresh-file-1 on conv-1.
+	if err := c.complete(context.Background(), completion{
+		ConversationID: "sess-1", Model: "claude-sonnet-5-6", ContextKey: "ctx-1", RequestKey: "rk-1",
+		History: []string{"u1"}, Prompt: "full-1", Images: []imageAttachment{img},
+	}, func() {}, func(json.RawMessage) error { return nil }); err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+
+	// Turn 2: ContextKey changes (e.g. dynamic tool_search), deleting conv-1 and creating conv-2.
+	// Must upload a fresh file_uuid (fresh-file-2) instead of reusing consumed fresh-file-1.
+	if err := c.complete(context.Background(), completion{
+		ConversationID: "sess-1", Model: "claude-sonnet-5-6", ContextKey: "ctx-2", RequestKey: "rk-2",
+		History: []string{"u1", "a1", "u2"}, Prompt: "full-2", Images: []imageAttachment{img},
+	}, func() {}, func(json.RawMessage) error { return nil }); err != nil {
+		t.Fatalf("turn 2 failed: %v", err)
+	}
+
+	// Turn 3: conv-2 returns 404 on delta continuation; client must transparently recreate conv-3,
+	// freshly upload full images (fresh-file-3), and retry with full prompt.
+	if err := c.complete(context.Background(), completion{
+		ConversationID: "sess-1", Model: "claude-sonnet-5-6", ContextKey: "ctx-2", RequestKey: "rk-3",
+		History: []string{"u1", "a1", "u2", "a2", "u3"}, Prompt: "full-3", DeltaPrompt: "delta-3",
+		BaseHistoryLength: 3, Images: []imageAttachment{img},
+	}, func() {}, func(json.RawMessage) error { return nil }); err != nil {
+		t.Fatalf("turn 3 failed: %v", err)
+	}
+
+	// Turn 4: delta continuation on recovered conv-3 must succeed with 0 new uploads.
+	if err := c.complete(context.Background(), completion{
+		ConversationID: "sess-1", Model: "claude-sonnet-5-6", ContextKey: "ctx-2", RequestKey: "rk-4",
+		History: []string{"u1", "a1", "u2", "a2", "u3", "a3", "u4"}, Prompt: "full-4", DeltaPrompt: "delta-4",
+		BaseHistoryLength: 5, Images: []imageAttachment{img},
+	}, func() {}, func(json.RawMessage) error { return nil }); err != nil {
+		t.Fatalf("turn 4 failed: %v", err)
+	}
+
+	if uploadSeq.Load() != 3 {
+		t.Fatalf("expected 3 fresh uploads, got %d", uploadSeq.Load())
+	}
+	if len(seen) != 4 {
+		t.Fatalf("expected 4 successful completions, got %d: %+v", len(seen), seen)
+	}
+	if seen[0].conv != "conv-1" || len(seen[0].files) != 1 || seen[0].files[0] != "fresh-file-1" {
+		t.Fatalf("unexpected turn 1 completion: %+v", seen[0])
+	}
+	if seen[1].conv != "conv-2" || len(seen[1].files) != 1 || seen[1].files[0] != "fresh-file-2" {
+		t.Fatalf("unexpected turn 2 completion: %+v", seen[1])
+	}
+	if seen[2].conv != "conv-3" || seen[2].prompt != "full-3" || len(seen[2].files) != 1 || seen[2].files[0] != "fresh-file-3" {
+		t.Fatalf("unexpected turn 3 recovery completion: %+v", seen[2])
+	}
+	if seen[3].conv != "conv-3" || seen[3].prompt != "delta-4" || len(seen[3].files) != 0 {
+		t.Fatalf("unexpected turn 4 delta completion: %+v", seen[3])
+	}
+}
