@@ -34,6 +34,9 @@ export default {
     if (options.persistUsageCache !== undefined && typeof options.persistUsageCache !== 'boolean') {
       throw new Error('persistUsageCache must be a boolean');
     }
+    if (options.webSearch !== undefined && typeof options.webSearch !== 'boolean') {
+      throw new Error('webSearch must be a boolean');
+    }
     if (options.cacheDir !== undefined && (typeof options.cacheDir !== 'string' || !options.cacheDir.trim())) {
       throw new Error('cacheDir must be a nonempty path string');
     }
@@ -398,6 +401,7 @@ export default {
             const efforts = Array.isArray(m.efforts) ? m.efforts.filter(level => typeof level === 'string' && level) : [];
             const reasoning = Boolean(m.supportsThinking || efforts.length > 0);
             const supportsImage = Boolean(m.supportsImages);
+            const supportsWebSearch = Boolean(m.supportsWebSearch);
             const variants = Object.fromEntries(efforts.map(level => [level, {}]));
             return [m.id, {
               id: m.id,
@@ -413,6 +417,7 @@ export default {
                 output: { text: true },
               },
               ...(efforts.length ? { variants } : {}),
+              ...(supportsWebSearch ? { searchTool: true } : {}),
             }];
           }));
         },

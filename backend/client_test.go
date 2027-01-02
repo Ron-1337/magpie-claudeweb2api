@@ -414,8 +414,8 @@ func TestModelSelectorFiltersUnavailableModelsAndFallback(t *testing.T) {
 					"models": [
 						{"id":"claude-fable-5-2","name":"Fable 5.2","section":"main","disabled":true,"disabled_reason":{"type":"upgrade_required","required_plan":"pro"}},
 						{"id":"claude-opus-5-6","name":"Opus 5.6","section":"main","disabled":true,"disabled_reason":{"type":"upgrade_required","required_plan":"pro"}},
-						{"id":"claude-sonnet-5-6","name":"Sonnet 5.6","section":"main","hard_limit":950000,"capabilities":{"mm_images":true},"thinking":{"type":"effort_and_mode","effort_options":[{"id":"low"},{"id":"medium"},{"id":"high"},{"id":"xhigh"},{"id":"max"}],"mode_options":[{"id":"auto"}]}},
-						{"id":"claude-haiku-5-5","name":"Haiku 5.5","section":"main","hard_limit":950000,"capabilities":{"mm_images":false},"thinking":{"type":"effort_and_mode"}},
+						{"id":"claude-sonnet-5-6","name":"Sonnet 5.6","section":"main","hard_limit":950000,"capabilities":{"mm_images":true,"web_search":true},"thinking":{"type":"effort_and_mode","effort_options":[{"id":"low"},{"id":"medium"},{"id":"high"},{"id":"xhigh"},{"id":"max"}],"mode_options":[{"id":"auto"}]}},
+						{"id":"claude-haiku-5-5","name":"Haiku 5.5","section":"main","hard_limit":950000,"capabilities":{"mm_images":false,"web_search":false},"thinking":{"type":"effort_and_mode"}},
 						{"id":"claude-sonnet-5-5","name":"Sonnet 5.5","section":"overflow"},
 						{"id":"claude-opus-4-5-20251101","name":"Opus 4.5","section":"deprecated","disabled":true}
 					]
@@ -451,6 +451,9 @@ func TestModelSelectorFiltersUnavailableModelsAndFallback(t *testing.T) {
 	}
 	if !cat.Models[0].SupportsImages || cat.Models[1].SupportsImages {
 		t.Fatalf("unexpected mm_images parsing: m0=%+v m1=%+v", cat.Models[0], cat.Models[1])
+	}
+	if !cat.Models[0].SupportsWebSearch || cat.Models[1].SupportsWebSearch {
+		t.Fatalf("unexpected web_search parsing: m0=%+v m1=%+v", cat.Models[0], cat.Models[1])
 	}
 	// Cached call must not re-hit upstream.
 	if _, err := cFree.accountCatalog(context.Background(), false); err != nil {
@@ -833,5 +836,48 @@ func TestImageUploadAndCompletionFiles(t *testing.T) {
 	}
 	if len(completionFiles) != 3 || len(completionFiles[0]) != 1 || completionFiles[0][0] != "file-uuid-1" || len(completionFiles[1]) != 0 || len(completionFiles[2]) != 1 || completionFiles[2][0] != "file-uuid-2" {
 		t.Fatalf("unexpected completion files across turns: %+v", completionFiles)
+	}
+}
+
+func TestWebSearchToolPassedOnlyWhenRequested(t *testing.T) {
+	var seenTools [][]map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/organizations":
+			fmt.Fprint(w, `[{"uuid":"org-ws"}]`)
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/chat_conversations"):
+			fmt.Fprint(w, `{"uuid":"conv-ws"}`)
+		case r.Method == "DELETE":
+			w.WriteHeader(204)
+		case strings.HasSuffix(r.URL.Path, "/completion"):
+			var body struct {
+				Tools []map[string]any `json:"tools"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			seenTools = append(seenTools, body.Tools)
+			fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+
+	c, err := newClient(server.URL, "", credentials{Key: "ws-acc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeClients([]*client{c})
+
+	if err := c.complete(context.Background(), completion{Model: "claude-sonnet-5-6", Prompt: "no search", WebSearch: false}, func() {}, func(json.RawMessage) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.complete(context.Background(), completion{Model: "claude-sonnet-5-6", Prompt: "do search", WebSearch: true}, func() {}, func(json.RawMessage) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(seenTools) != 2 || len(seenTools[0]) != 0 {
+		t.Fatalf("expected empty tools when WebSearch=false, got %+v", seenTools)
+	}
+	if len(seenTools[1]) != 1 || seenTools[1][0]["type"] != "web_search_v0" || seenTools[1][0]["name"] != "web_search" {
+		t.Fatalf("expected web_search_v0 when WebSearch=true, got %+v", seenTools[1])
 	}
 }

@@ -629,3 +629,134 @@ test('image input declares image capability, uploads via /api/{org}/upload, and 
   await stop();
   assert.equal(host.exitCode, 0);
 });
+
+test('on-demand web search declares searchTool=true, forwards web_search_v0, and returns Anthropic search blocks', { timeout: 30_000 }, async t => {
+  const seenTools = [];
+  const server = http.createServer((req, res) => {
+    if (req.url === '/api/organizations') {
+      return res.end(JSON.stringify([{ uuid: 'org-ws', analytics_subscription_plan: 'claude_free', capabilities: ['chat'] }]));
+    }
+    if (req.url === '/api/account') {
+      return res.end(JSON.stringify({ email_address: 'search@example.com' }));
+    }
+    if (req.url === '/api/organizations/org-ws/model_selector/chat') {
+      return res.end(JSON.stringify({
+        model_selector_config: [{
+          id: 'chat',
+          models: [
+            {
+              id: 'claude-sonnet-5-6',
+              name: 'Sonnet 5.6',
+              section: 'main',
+              capabilities: { mm_images: true, web_search: true },
+              thinking: { type: 'effort_and_mode', effort_options: [{ id: 'medium' }] },
+            },
+          ],
+        }],
+      }));
+    }
+    if (req.method === 'DELETE') {
+      res.writeHead(204);
+      return res.end();
+    }
+    if (req.url.endsWith('/chat_conversations')) {
+      return res.end('{"uuid":"conv-ws"}');
+    }
+    if (req.url.endsWith('/completion')) {
+      let body = '';
+      req.on('data', part => { body += part; });
+      req.on('end', () => {
+        const parsed = JSON.parse(body);
+        seenTools.push(parsed.tools ?? []);
+        res.setHeader('content-type', 'text/event-stream');
+        if ((parsed.tools ?? []).some(x => x.type === 'web_search_v0')) {
+          res.write('data: {"type":"content_block_start","content_block":{"type":"tool_use","id":"toolu_s1","name":"web_search","input":{"query":"magpie search"}}}\n\n');
+          res.write('data: {"type":"content_block_stop"}\n\n');
+          res.write('data: {"type":"content_block_start","content_block":{"type":"tool_result","tool_use_id":"toolu_s1","name":"web_search","content":[{"type":"knowledge","title":"Magpie Docs","url":"https://magpie.example/docs"}]}}\n\n');
+          res.write('data: {"type":"content_block_stop"}\n\n');
+          res.write('data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Found Magpie Docs."}}\n\n');
+        } else {
+          res.write('data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Plain reply."}}\n\n');
+        }
+        res.end('data: {"type":"message_stop"}\n\n');
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+
+  const host = fork(new URL('./fixtures/plugin-host.mjs', import.meta.url), [], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  let sequence = 0;
+  const pending = new Map();
+  host.on('message', ({ id, result, error }) => {
+    const task = pending.get(id);
+    if (!task) return;
+    pending.delete(id);
+    if (error) task.reject(new Error(error));
+    else task.resolve(result);
+  });
+  const fail = error => { for (const task of pending.values()) task.reject(error); pending.clear(); };
+  host.on('error', fail);
+  host.on('exit', () => fail(new Error('Test plugin host exited')));
+  const rpc = (action, value) => new Promise((resolve, reject) => {
+    const id = ++sequence;
+    pending.set(id, { resolve, reject });
+    host.send({ id, action, value }, error => { if (error) { pending.delete(id); reject(error); } });
+  });
+  const stop = async () => {
+    if (host.exitCode !== null || host.signalCode !== null) return;
+    const exited = once(host, 'exit');
+    host.send({ action: 'exit' });
+    await exited;
+  };
+  t.after(async () => {
+    await stop();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+
+  await rpc('load', { origin: `http://127.0.0.1:${server.address().port}`, proxy: 'direct', persistUsageCache: false });
+  const auth = { type: 'api', key: 'search-acc' };
+
+  const listed = await rpc('models', { auth, refresh: true });
+  assert.equal(listed.ok, true);
+  assert.equal(listed.details['claude-sonnet-5-6'].searchTool, true);
+
+  // 1. Plain request keeps tools: [] (does not enable web search unnecessarily).
+  const plainRes = await rpc('fetch', {
+    url: 'https://claude-web.invalid/v1/messages',
+    init: { method: 'POST', body: JSON.stringify({ model: 'claude-sonnet-5-6', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] }) },
+    auth,
+  });
+  assert.equal(plainRes.status, 200);
+  assert.deepEqual(seenTools[0], []);
+
+  // 2. Request offering Anthropic web_search_20250305 enables web_search_v0 and translates search blocks.
+  const searchRes = await rpc('fetch', {
+    url: 'https://claude-web.invalid/v1/messages',
+    init: {
+      method: 'POST',
+      headers: { 'x-magpie-session': 'ws-sess' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-6',
+        max_tokens: 200,
+        tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }],
+        messages: [{ role: 'user', content: 'search magpie' }],
+      }),
+    },
+    auth,
+  });
+  assert.equal(searchRes.status, 200);
+  assert.deepEqual(seenTools[1], [{ type: 'web_search_v0', name: 'web_search' }]);
+  const body = JSON.parse(searchRes.body);
+  assert.equal(body.content[0].type, 'server_tool_use');
+  assert.equal(body.content[1].type, 'web_search_tool_result');
+  assert.equal(body.content[1].content[0].url, 'https://magpie.example/docs');
+  assert.equal(body.content[2].text, 'Found Magpie Docs.');
+
+  await stop();
+  assert.equal(host.exitCode, 0);
+});

@@ -345,3 +345,55 @@ test('effort header, body precedence, thinking linkage, stable tool nonce, and d
   assert.equal(delta.includes('SYSTEM PROMPT'), false);
   assert.equal(delta.includes('first question'), false);
 });
+
+test('Anthropic web_search server tool enables web_search_v0 and translates SSE search blocks cleanly', async () => {
+  const wsReq = prepare(request({
+    tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }, tool],
+    messages: [{ role: 'user', content: 'latest news' }],
+  }));
+  assert.equal(wsReq.webSearch, true);
+  assert.equal(wsReq.completion.web_search, true);
+  assert.equal(wsReq.tools.length, 1);
+  assert.equal(wsReq.tools[0].name, 'Read');
+  assert.equal(wsReq.completion.prompt.includes('web_search_20250305'), false);
+
+  const plainReq = prepare(request({ messages: [{ role: 'user', content: 'plain chat' }] }));
+  assert.equal(plainReq.webSearch, false);
+  assert.equal(plainReq.completion.web_search, undefined);
+  assert.notEqual(wsReq.completion.context_key, plainReq.completion.context_key);
+
+  // Translate simulated Claude web SSE stream with tool_use(web_search) -> tool_result -> text.
+  const wsSource = {
+    async *[Symbol.asyncIterator]() {
+      yield { event: 'data', data: { type: 'content_block_start', content_block: { type: 'tool_use', id: 'toolu_ws_1', name: 'web_search', input: {} } } };
+      yield { event: 'data', data: { type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json: '{"query":"claude web search"}' } } };
+      yield { event: 'data', data: { type: 'content_block_stop' } };
+      yield { event: 'data', data: { type: 'content_block_start', content_block: { type: 'tool_result', tool_use_id: 'toolu_ws_1', name: 'web_search', content: [{ type: 'knowledge', title: 'Example News', url: 'https://example.com/news', metadata: { page_age: '1d' } }] } } };
+      yield { event: 'data', data: { type: 'content_block_stop' } };
+      yield { event: 'data', data: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Here is the summary.' } } };
+      yield { event: 'data', data: { type: 'message_stop' } };
+    },
+    close() {},
+  };
+  const body = await (await response(wsSource, wsReq)).json();
+  assert.equal(body.stop_reason, 'end_turn');
+  assert.equal(body.content[0].type, 'server_tool_use');
+  assert.equal(body.content[0].name, 'web_search');
+  assert.deepEqual(body.content[0].input, { query: 'claude web search' });
+  assert.equal(body.content[1].type, 'web_search_tool_result');
+  assert.equal(body.content[1].tool_use_id, 'toolu_ws_1');
+  assert.deepEqual(body.content[1].content, [{ type: 'web_search_result', url: 'https://example.com/news', title: 'Example News', page_age: '1d' }]);
+  assert.equal(body.content[2].type, 'text');
+  assert.equal(body.content[2].text, 'Here is the summary.');
+
+  // Multi-turn history containing previous server_tool_use / web_search_tool_result blocks is accepted cleanly.
+  const followUp = prepare(request({
+    tools: [{ type: 'web_search_20250305', name: 'web_search' }],
+    messages: [
+      { role: 'user', content: 'latest news' },
+      { role: 'assistant', content: body.content },
+      { role: 'user', content: 'tell me more' },
+    ],
+  }));
+  assert.equal(followUp.completion.history.length, 3);
+});

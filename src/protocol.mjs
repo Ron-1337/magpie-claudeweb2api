@@ -59,6 +59,15 @@ function contentText(content, allowTools = true, imageCollector = null) {
     if (allowTools && block.type === 'tool_use' && typeof block.id === 'string' && typeof block.name === 'string' && object(block.input)) {
       return `[Previous tool call]\n${JSON.stringify({ id: block.id, name: block.name, input: block.input })}`;
     }
+    if (allowTools && block.type === 'server_tool_use' && typeof block.name === 'string') {
+      return `[Web search call]\n${JSON.stringify({ id: block.id ?? '', name: block.name, input: object(block.input) ? block.input : {} })}`;
+    }
+    if (allowTools && block.type === 'web_search_tool_result') {
+      const items = Array.isArray(block.content)
+        ? block.content.filter(object).map(item => ({ title: item.title ?? '', url: item.url ?? '' })).filter(item => item.url || item.title)
+        : [];
+      return `[Web search results]\n${JSON.stringify({ tool_use_id: block.tool_use_id ?? '', results: items })}`;
+    }
     if (allowTools && block.type === 'tool_result' && typeof block.tool_use_id === 'string') {
       return `[Tool result]\n${JSON.stringify({ tool_use_id: block.tool_use_id, is_error: !!block.is_error, content: typeof block.content === 'string' ? block.content : contentText(block.content ?? [], false, imageCollector) })}`;
     }
@@ -123,16 +132,31 @@ export function prepare(body, options = {}, runtime = {}) {
 
   const sequences = req.stop_sequences === undefined ? [] : req.stop_sequences;
   if (!Array.isArray(sequences) || sequences.length > 64 || sequences.some(s => typeof s !== 'string' || !s.length || s.length > 8192)) fail('stop_sequences must contain at most 64 nonempty strings of at most 8192 characters');
-  const tools = req.tools ?? [];
-  if (!Array.isArray(tools) || tools.some(t => !object(t) || typeof t.name !== 'string' || !t.name || !object(t.input_schema))) fail('Invalid tool definitions');
+  const rawTools = req.tools ?? [];
+  if (!Array.isArray(rawTools)) fail('Invalid tool definitions');
+  let requestedWebSearch = options?.webSearch === true;
+  const tools = [];
+  for (const t of rawTools) {
+    if (!object(t)) fail('Invalid tool definitions');
+    const isWebSearchTool =
+      (typeof t.type === 'string' && t.type.toLowerCase().startsWith('web_search')) ||
+      (t.name === 'web_search' && !('input_schema' in t));
+    if (isWebSearchTool) {
+      requestedWebSearch = true;
+      continue;
+    }
+    if (typeof t.name !== 'string' || !t.name || !object(t.input_schema)) fail('Invalid tool definitions');
+    tools.push(t);
+  }
   if (new Set(tools.map(t => t.name)).size !== tools.length) fail('Tool names must be unique');
   for (const tool of tools) checkSchema(tool.input_schema);
   let choice = req.tool_choice ?? { type: 'auto' };
   if (!object(choice) || !['auto', 'any', 'tool', 'none'].includes(choice.type)) fail('Unsupported tool_choice');
   if (choice.disable_parallel_tool_use !== undefined && typeof choice.disable_parallel_tool_use !== 'boolean') fail('disable_parallel_tool_use must be a boolean');
   if (choice.type === 'tool' && !tools.some(t => t.name === choice.name)) fail('tool_choice names an undefined tool');
-  if (['tool', 'any'].includes(choice.type) && !tools.length) fail('tool_choice requires tools');
+  if (['tool', 'any'].includes(choice.type) && !tools.length && !requestedWebSearch) fail('tool_choice requires tools');
   const active = choice.type === 'none' ? [] : tools;
+  const webSearch = choice.type === 'none' ? false : requestedWebSearch;
   const systemText = req.system !== undefined ? contentText(req.system, false) : undefined;
   const normalizedMessages = [];
   const history = [];
@@ -191,7 +215,7 @@ export function prepare(body, options = {}, runtime = {}) {
   const prompt = formatFullPrompt(initialNonce);
   const fullImages = allImages.map(img => ({ media_type: img.media_type, data: img.data }));
   const prepared = {
-    req, tools: active, choice,
+    req, tools: active, webSearch, choice,
     toolNonce: initialNonce,
     start: `[MAGPIE_TOOL_${initialNonce}]`,
     end: `[/MAGPIE_TOOL_${initialNonce}]`,
@@ -214,11 +238,12 @@ export function prepare(body, options = {}, runtime = {}) {
       conversation_id: req.conversation_id?.trim() ?? '',
       turn_key: randomUUID(),
       history,
-      context_key: digest(JSON.stringify([req.system ?? '', tools, choice, thinking])),
-      request_key: digest(JSON.stringify([history, req.model, req.system ?? '', tools, choice, thinking, effort, req.max_tokens, sequences])),
+      context_key: digest(JSON.stringify([req.system ?? '', tools, choice, thinking, webSearch])),
+      request_key: digest(JSON.stringify([history, req.model, req.system ?? '', tools, choice, thinking, webSearch, effort, req.max_tokens, sequences])),
       model: req.model,
       prompt,
       ...(fullImages.length ? { images: fullImages } : {}),
+      ...(webSearch ? { web_search: true } : {}),
       effort,
       thinking,
       locale: options.locale ?? 'en-US',
@@ -386,6 +411,28 @@ export async function* translate(source, p) {
       }
     }
   };
+  let serverToolOpen = null;
+  let lastServerToolId = '';
+  const normalizeSearchResults = rawContent => {
+    if (!Array.isArray(rawContent)) return [];
+    const results = [];
+    for (const item of rawContent) {
+      if (!object(item)) continue;
+      const url = typeof item.url === 'string' && item.url.trim() ? item.url.trim() : '';
+      const title = typeof item.title === 'string' ? item.title.trim() : '';
+      if (!url && !title) continue;
+      const pageAge = typeof item.page_age === 'string' && item.page_age.trim()
+        ? item.page_age.trim()
+        : (typeof item.metadata?.page_age === 'string' && item.metadata.page_age.trim() ? item.metadata.page_age.trim() : '');
+      results.push({
+        type: 'web_search_result',
+        url,
+        title,
+        ...(pageAge ? { page_age: pageAge } : {}),
+      });
+    }
+    return results;
+  };
   for await (const msg of source) {
     if (msg.event !== 'data') continue;
     const event = msg.data;
@@ -394,7 +441,55 @@ export async function* translate(source, p) {
       const status = type === 'rate_limit_error' ? 429 : type === 'authentication_error' ? 401 : 502;
       throw new BackendError(`Claude stream reported ${type === 'rate_limit_error' ? 'a rate limit' : type === 'authentication_error' ? 'expired authentication' : 'an upstream error'}`, status);
     }
-    if (event.type === 'content_block_start' && event.content_block?.type === 'tool_use') throw new BackendError('Native web tool calls are not supported');
+    if (event.type === 'content_block_start' && (event.content_block?.type === 'tool_use' || event.content_block?.type === 'server_tool_use')) {
+      if (!p.webSearch) throw new BackendError('Native web tool calls are not supported');
+      const name = typeof event.content_block.name === 'string' ? event.content_block.name : '';
+      if (name === 'web_search' || name === 'web_fetch') {
+        if (textOpen) { flushTextBlock(); yield { type: 'content_block_stop', index: index++ }; textOpen = false; }
+        const toolId = typeof event.content_block.id === 'string' && event.content_block.id
+          ? event.content_block.id
+          : 'srvtoolu_' + randomUUID().replaceAll('-', '');
+        lastServerToolId = toolId;
+        serverToolOpen = { id: toolId, name, partialJson: '' };
+        yield { type: 'content_block_start', index, content_block: { type: 'server_tool_use', id: toolId, name, input: {} } };
+        if (object(event.content_block.input) && Object.keys(event.content_block.input).length > 0) {
+          const initial = JSON.stringify(event.content_block.input);
+          serverToolOpen.partialJson = initial;
+          yield { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: initial } };
+        }
+      }
+      continue;
+    }
+    if (event.type === 'content_block_delta' && event.delta?.type === 'input_json_delta' && serverToolOpen) {
+      if (typeof event.delta.partial_json === 'string' && event.delta.partial_json) {
+        serverToolOpen.partialJson += event.delta.partial_json;
+        yield { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: event.delta.partial_json } };
+      }
+      continue;
+    }
+    if (event.type === 'content_block_stop' && serverToolOpen) {
+      let parsedInput = {};
+      if (serverToolOpen.partialJson) {
+        try { const parsed = JSON.parse(serverToolOpen.partialJson); if (object(parsed)) parsedInput = parsed; } catch {}
+      }
+      assistantBlocks.push({ type: 'server_tool_use', id: serverToolOpen.id, name: serverToolOpen.name, input: parsedInput });
+      yield { type: 'content_block_stop', index: index++ };
+      serverToolOpen = null;
+      continue;
+    }
+    if (event.type === 'content_block_start' && (event.content_block?.type === 'tool_result' || event.content_block?.type === 'web_search_tool_result')) {
+      if (!p.webSearch) continue;
+      if (textOpen) { flushTextBlock(); yield { type: 'content_block_stop', index: index++ }; textOpen = false; }
+      const toolUseId = typeof event.content_block.tool_use_id === 'string' && event.content_block.tool_use_id
+        ? event.content_block.tool_use_id
+        : (lastServerToolId || 'srvtoolu_' + randomUUID().replaceAll('-', ''));
+      const results = normalizeSearchResults(event.content_block.content);
+      const resultBlock = { type: 'web_search_tool_result', tool_use_id: toolUseId, content: results };
+      assistantBlocks.push(resultBlock);
+      yield { type: 'content_block_start', index, content_block: resultBlock };
+      yield { type: 'content_block_stop', index: index++ };
+      continue;
+    }
     if (event.type === 'content_block_delta' && event.delta?.type === 'text_delta' || event.type === 'content_block_start' && event.content_block?.type === 'text') {
       const text = event.type === 'content_block_start' ? event.content_block.text : event.delta.text;
       if (typeof text !== 'string') throw new BackendError('Invalid Claude text delta');
@@ -414,6 +509,15 @@ export async function* translate(source, p) {
   if (parser && !limited && !matcher.matched) yield* emit(parser.items('', true));
   if (!limited && !matcher.matched) yield* emitText(matcher.feed('', true));
   if (!limited && !matcher.matched && upstreamReason === 'end_turn' && ['any', 'tool'].includes(p.choice.type) && !calls) throw new BackendError('Model did not produce the required tool call');
+  if (serverToolOpen) {
+    let parsedInput = {};
+    if (serverToolOpen.partialJson) {
+      try { const parsed = JSON.parse(serverToolOpen.partialJson); if (object(parsed)) parsedInput = parsed; } catch {}
+    }
+    assistantBlocks.push({ type: 'server_tool_use', id: serverToolOpen.id, name: serverToolOpen.name, input: parsedInput });
+    yield { type: 'content_block_stop', index: index++ };
+    serverToolOpen = null;
+  }
   if (textOpen) { flushTextBlock(); yield { type: 'content_block_stop', index }; }
   const reason = limited ? 'max_tokens' : matcher.matched ? 'stop_sequence' : upstreamReason === 'refusal' ? 'refusal' : calls ? 'tool_use' : upstreamReason;
   p.keepConversation = stopped && !limited && !matcher.matched;
@@ -441,11 +545,13 @@ export async function response(source, p, signal) {
         if (event.type === 'content_block_delta') {
           const block = blocks[event.index];
           if (event.delta.type === 'text_delta') block.text += event.delta.text;
-          else json.set(event.index, (json.get(event.index) ?? '') + event.delta.partial_json);
+          else if (event.delta.type === 'input_json_delta') json.set(event.index, (json.get(event.index) ?? '') + event.delta.partial_json);
         }
         if (event.type === 'message_delta') { Object.assign(message, event.delta); message.usage.output_tokens = event.usage.output_tokens; }
       }
-      for (const [i, value] of json) blocks[i].input = JSON.parse(value);
+      for (const [i, value] of json) {
+        try { blocks[i].input = value ? JSON.parse(value) : {}; } catch { blocks[i].input = {}; }
+      }
       message.content = blocks;
       return Response.json(message, { headers: { 'cache-control': 'no-store' } });
     } finally { source.close(); }

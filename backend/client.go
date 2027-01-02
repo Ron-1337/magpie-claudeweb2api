@@ -35,13 +35,14 @@ const (
 )
 
 type modelInfo struct {
-	ID               string   `json:"id"`
-	Name             string   `json:"name,omitempty"`
-	ContextLimit     int      `json:"contextLimit,omitempty"`
-	SupportsThinking bool     `json:"supportsThinking,omitempty"`
-	SupportsImages   bool     `json:"supportsImages,omitempty"`
-	Efforts          []string `json:"efforts,omitempty"`
-	ThinkingModes    []string `json:"thinkingModes,omitempty"`
+	ID                string   `json:"id"`
+	Name              string   `json:"name,omitempty"`
+	ContextLimit      int      `json:"contextLimit,omitempty"`
+	SupportsThinking  bool     `json:"supportsThinking,omitempty"`
+	SupportsImages    bool     `json:"supportsImages,omitempty"`
+	SupportsWebSearch bool     `json:"supportsWebSearch,omitempty"`
+	Efforts           []string `json:"efforts,omitempty"`
+	ThinkingModes     []string `json:"thinkingModes,omitempty"`
 }
 
 type imageAttachment struct {
@@ -579,7 +580,8 @@ func (c *client) fetchModelSelector(ctx context.Context, org string) ([]modelInf
 				DisabledReason json.RawMessage `json:"disabled_reason"`
 				HardLimit      int             `json:"hard_limit"`
 				Capabilities   struct {
-					MMImages *bool `json:"mm_images"`
+					MMImages  *bool `json:"mm_images"`
+					WebSearch *bool `json:"web_search"`
 				} `json:"capabilities"`
 				Thinking struct {
 					Type          string `json:"type"`
@@ -644,14 +646,19 @@ func (c *client) fetchModelSelector(ctx context.Context, org string) ([]modelInf
 		if m.Capabilities.MMImages != nil {
 			supportsImages = *m.Capabilities.MMImages
 		}
+		supportsWebSearch := false
+		if m.Capabilities.WebSearch != nil {
+			supportsWebSearch = *m.Capabilities.WebSearch
+		}
 		out = append(out, modelInfo{
-			ID:               id,
-			Name:             strings.TrimSpace(m.Name),
-			ContextLimit:     m.HardLimit,
-			SupportsThinking: (thinkType != "" && thinkType != "none") || len(efforts) > 0,
-			SupportsImages:   supportsImages,
-			Efforts:          efforts,
-			ThinkingModes:    modes,
+			ID:                id,
+			Name:              strings.TrimSpace(m.Name),
+			ContextLimit:      m.HardLimit,
+			SupportsThinking:  (thinkType != "" && thinkType != "none") || len(efforts) > 0,
+			SupportsImages:    supportsImages,
+			SupportsWebSearch: supportsWebSearch,
+			Efforts:           efforts,
+			ThinkingModes:     modes,
 		})
 	}
 	return out, nil
@@ -685,7 +692,7 @@ func (c *client) fetchBootstrapModels(ctx context.Context, org, tier string) ([]
 			continue
 		}
 		seen[id] = true
-		out = append(out, modelInfo{ID: id, SupportsImages: true})
+		out = append(out, modelInfo{ID: id, SupportsImages: true, SupportsWebSearch: true})
 	}
 	if len(out) == 0 {
 		return nil, &apiError{Status: 502, Message: "Claude model catalog is empty"}
@@ -917,6 +924,7 @@ type completion struct {
 	BaseHistoryLength int               `json:"base_history_length,omitempty"`
 	Images            []imageAttachment `json:"images,omitempty"`
 	DeltaImages       []imageAttachment `json:"delta_images,omitempty"`
+	WebSearch         bool              `json:"web_search,omitempty"`
 	Effort            string            `json:"effort"`
 	Thinking          string            `json:"thinking"`
 	Locale            string            `json:"locale"`
@@ -985,12 +993,16 @@ func (c *client) complete(ctx context.Context, p completion, head func(), emit f
 	if len(fileUUIDs) > 0 {
 		filesField = fileUUIDs
 	}
+	toolsField := []any{}
+	if p.WebSearch {
+		toolsField = []any{map[string]any{"type": "web_search_v0", "name": "web_search"}}
+	}
 	assistant := uuid()
 	body := map[string]any{
 		"prompt": promptToSend, "model": p.Model, "effort": p.Effort, "thinking_mode": p.Thinking,
 		"timezone": p.Timezone, "locale": p.Locale, "parent_message_uuid": parent,
 		"turn_message_uuids": map[string]string{"human_message_uuid": uuid(), "assistant_message_uuid": assistant},
-		"tools":              []any{}, "attachments": []any{}, "files": filesField, "sync_sources": []any{}, "rendering_mode": "messages",
+		"tools":              toolsField, "attachments": []any{}, "files": filesField, "sync_sources": []any{}, "rendering_mode": "messages",
 		"create_conversation_params": map[string]any{"name": "", "model": p.Model, "include_conversation_preferences": true, "is_temporary": true, "tool_search_mode": "auto"},
 	}
 	resp, e := c.request(ctx, "POST", "/api/organizations/"+url.PathEscape(org)+"/chat_conversations/"+url.PathEscape(conv)+"/completion", body, "/chat/"+conv)
