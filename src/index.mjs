@@ -189,8 +189,21 @@ export default {
                 const headers = new Headers(init.headers);
                 const headerEffort = headers.get('x-magpie-effort') ?? '';
                 const p = prepare(init.body, options, { headerEffort });
-                const named = ['x-claudeweb-conversation', 'x-magpie-session', 'x-session-id', 'x-opencode-session', 'session_id'].map(name => headers.get(name)).find(Boolean);
-                if (!p.completion.conversation_id && named) p.completion.conversation_id = digest(named);
+                const named = [
+                  'x-claudeweb-conversation',
+                  'x-magpie-session',
+                  'x-session-affinity',
+                  'x-session-id',
+                  'x-opencode-session',
+                  'session_id',
+                  'session-id',
+                  'x-claude-code-session-id',
+                  'x-conversation-id',
+                ].map(name => headers.get(name)?.trim()).find(Boolean);
+                const subagent = headers.get('x-magpie-subagent')?.trim() ?? '';
+                if (!p.completion.conversation_id && named) {
+                  p.completion.conversation_id = digest(subagent ? `${named}\0subagent\0${subagent}` : named);
+                }
                 const auth = await getAuth();
                 const authOwner = typeof auth?.key === 'string' && auth.key.trim() ? sessionOwner(auth.key) : '';
                 if (authOwner) {

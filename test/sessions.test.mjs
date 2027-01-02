@@ -790,3 +790,125 @@ test('on-demand web search declares searchTool=true, forwards web_search_v0, and
   await stop();
   assert.equal(host.exitCode, 0);
 });
+
+
+test('x-session-affinity header binds session continuity and isolates sibling sessions and subagents', { timeout: 30_000 }, async t => {
+  let created = 0;
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    if (req.url === '/api/organizations') {
+      return res.end(JSON.stringify([{ uuid: 'org-aff', analytics_subscription_plan: 'claude_free', capabilities: ['chat'] }]));
+    }
+    if (req.method === 'DELETE') {
+      res.writeHead(204);
+      return res.end();
+    }
+    if (req.url.endsWith('/chat_conversations')) {
+      return res.end(JSON.stringify({ uuid: `conv-aff-${++created}` }));
+    }
+    if (req.url.endsWith('/completion')) {
+      let body = '';
+      req.on('data', part => { body += part; });
+      req.on('end', () => {
+        const parsed = JSON.parse(body);
+        const conv = req.url.split('/').at(-2);
+        seen.push({ conv, prompt: parsed.prompt });
+        res.setHeader('content-type', 'text/event-stream');
+        res.end(`data: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'reply-' + seen.length } })}\n\ndata: {"type":"message_stop"}\n\n`);
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+
+  const host = fork(new URL('./fixtures/plugin-host.mjs', import.meta.url), [], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  let sequence = 0;
+  const pending = new Map();
+  host.on('message', ({ id, result, error }) => {
+    const task = pending.get(id);
+    if (!task) return;
+    pending.delete(id);
+    if (error) task.reject(new Error(error));
+    else task.resolve(result);
+  });
+  const fail = error => { for (const task of pending.values()) task.reject(error); pending.clear(); };
+  host.on('error', fail);
+  host.on('exit', () => fail(new Error('Test plugin host exited')));
+  const rpc = (action, value) => new Promise((resolve, reject) => {
+    const id = ++sequence;
+    pending.set(id, { resolve, reject });
+    host.send({ id, action, value }, error => { if (error) { pending.delete(id); reject(error); } });
+  });
+  const stop = async () => {
+    if (host.exitCode !== null || host.signalCode !== null) return;
+    const exited = once(host, 'exit');
+    host.send({ action: 'exit' });
+    await exited;
+  };
+  t.after(async () => {
+    await stop();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+
+  await rpc('load', { origin: `http://127.0.0.1:${server.address().port}`, proxy: 'direct', persistUsageCache: false });
+  const auth = { type: 'api', key: 'aff-acc' };
+
+  // Turn 1 on affinity session A.
+  const r1 = await rpc('fetch', {
+    url: 'https://claude-web.invalid/v1/messages',
+    init: { method: 'POST', headers: { 'x-session-affinity': 'aff-a' }, body: JSON.stringify({ model: 'claude-sonnet-5-6', max_tokens: 100, messages: [{ role: 'user', content: 'turn 1' }] }) },
+    auth,
+  });
+  assert.equal(r1.status, 200);
+  const a1 = JSON.parse(r1.body).content[0].text;
+
+  // Interleaved turn on affinity session B with identical first message must get its own conversation.
+  const rB = await rpc('fetch', {
+    url: 'https://claude-web.invalid/v1/messages',
+    init: { method: 'POST', headers: { 'x-session-affinity': 'aff-b' }, body: JSON.stringify({ model: 'claude-sonnet-5-6', max_tokens: 100, messages: [{ role: 'user', content: 'turn 1' }] }) },
+    auth,
+  });
+  assert.equal(rB.status, 200);
+
+  // Subagent under affinity session A must also get its own isolated conversation.
+  const rSub = await rpc('fetch', {
+    url: 'https://claude-web.invalid/v1/messages',
+    init: { method: 'POST', headers: { 'x-session-affinity': 'aff-a', 'x-magpie-subagent': 'child-1' }, body: JSON.stringify({ model: 'claude-sonnet-5-6', max_tokens: 100, messages: [{ role: 'user', content: 'subagent task' }] }) },
+    auth,
+  });
+  assert.equal(rSub.status, 200);
+
+  // Turn 2 on affinity session A resumes conv-aff-1 with delta prompt only.
+  const r2 = await rpc('fetch', {
+    url: 'https://claude-web.invalid/v1/messages',
+    init: {
+      method: 'POST',
+      headers: { 'x-session-affinity': 'aff-a' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-5-6',
+        max_tokens: 100,
+        messages: [
+          { role: 'user', content: 'turn 1' },
+          { role: 'assistant', content: a1 },
+          { role: 'user', content: 'turn 2 delta' },
+        ],
+      }),
+    },
+    auth,
+  });
+  assert.equal(r2.status, 200);
+
+  assert.equal(created, 3);
+  assert.equal(seen[0].conv, 'conv-aff-1');
+  assert.equal(seen[1].conv, 'conv-aff-2');
+  assert.equal(seen[2].conv, 'conv-aff-3');
+  assert.equal(seen[3].conv, 'conv-aff-1');
+  assert.equal(seen[3].prompt, 'turn 2 delta');
+
+  await stop();
+  assert.equal(host.exitCode, 0);
+});
