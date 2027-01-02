@@ -12,7 +12,8 @@
 
 ## 当前状态
 
-当前版本 **0.2.4**（个人维护分支 `Ron-1337/magpie-claudeweb2api`），在原版基础上新增了：
+当前版本 **0.2.5**（个人维护分支 `Ron-1337/magpie-claudeweb2api`），在原版基础上新增了：
+- **图片识别与多模态上传**：按 `model_selector/chat` 的 `mm_images` 动态向 Magpie 声明 `capabilities.input.image: true` / `attachment: true`，支持 Anthropic `user` 消息与 `tool_result` 中的 base64 图片（PNG/JPEG/GIF/WebP，单图上限 10 MiB），经 `POST /api/{org}/upload` 上传并挂载至 `/completion` 的 `files`（增量续聊时仅上传本轮新增图片，并缓存重复图片 `file_uuid`）；
 - **真·增量续聊与跨号回切复用（`A → B → A`）**：会话绑定按 `(session, account, proxy)` 复合键隔离维护，且账号遭遇流前瞬时失败（`429/502/503/504`）时不销毁已提交会话；同一会话临时切到 B 后再切回 A 时，直接续接 A 原有的 `conv.uuid` 与前缀缓存，只增量补发在 B 上新增的问答轮次与本轮提问（同时支持按会话固定工具分隔符 `nonce`、编辑/重生成对话树节点回退及无 session 请求头隐式复用）；
 - **动态 `effort` 档位与 Magpie 推理选择器集成**：从 `/api/organizations/{org}/model_selector/chat` 自动读取各模型支持的 `effort_options`（`low` / `medium` / `high` / `xhigh` / `max`），向 Magpie 声明 `capabilities.reasoning` 与 `variants`，并原生支持 `x-magpie-effort` 请求头、`output_config.effort` 与插件 `options.effort`（切换档位不重置会话缓存）；
 - **原生继承 Magpie 代理配置**：自动通过 `magpie.proxy(origin)` 读取当前账号代理、Provider 默认代理或 Magpie 全局代理并按请求传入 Go 传输层（无需额外填写插件 `options.proxy`，显式配置 `options.proxy` 时仍可覆盖）；
@@ -98,7 +99,7 @@ magpie plugin add /absolute/path/to/magpie-claudeweb2api
 | 客户端工具 | 支持 `tool_use`、`tool_result`、工具选择和禁止并行；工具由客户端执行 |
 | 停止词与取消 | 支持 `stop_sequences`、输出预算、取消和超时 |
 | 上游错误 | 保留 401/403/429、Retry-After 和流中错误，不伪造成功结束 |
-| 图片、附件、网页内置工具 | 暂不支持 |
+| 图片识别 | 支持用户消息与 `tool_result` 中的 base64 PNG/JPEG/GIF/WebP 图片（单图 ≤ 10 MiB，按模型 `mm_images` 向 Magpie 声明视觉能力）；暂不支持远端 URL 拉取、PDF/音频或网页内置工具 |
 | 额度与存活检测 | 支持实时验活（含 `active_flags` 封禁/限制识别）与对话流 `message_limit` 被动采集 5h/7d 额度快照 |
 | 签名的 extended thinking、自动登录/续期 | 暂不支持 |
 | 精确 token、prompt cache 计费 | 不支持；usage 按 Unicode 字符数 / 4 估算 |

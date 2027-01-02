@@ -242,6 +242,8 @@ export default {
                         matchedBaseLen = matched.reqLen;
                         p.completion.base_history_length = matched.reqLen;
                         p.completion.delta_prompt = delta;
+                        const dImgs = p.deltaImages(matched.reqLen + 1);
+                        if (dImgs.length) p.completion.delta_images = dImgs;
                       }
                     } else {
                       // History diverged or assistant output was edited: force fresh
@@ -313,6 +315,7 @@ export default {
                   matchedBaseLen = 0;
                   p.completion.base_history_length = 0;
                   delete p.completion.delta_prompt;
+                  delete p.completion.delta_images;
                   if (binding) {
                     binding.backendId = backendId;
                     binding.turns = [];
@@ -394,6 +397,7 @@ export default {
           return Object.fromEntries(cat.models.map(m => {
             const efforts = Array.isArray(m.efforts) ? m.efforts.filter(level => typeof level === 'string' && level) : [];
             const reasoning = Boolean(m.supportsThinking || efforts.length > 0);
+            const supportsImage = Boolean(m.supportsImages);
             const variants = Object.fromEntries(efforts.map(level => [level, {}]));
             return [m.id, {
               id: m.id,
@@ -401,7 +405,13 @@ export default {
               api: { id: m.id, url: 'https://claude-web.invalid/v1', npm: '@ai-sdk/anthropic' },
               // These are adapter planning limits, not claims about the subscription's limits.
               limit: { context: options.contextLimit ?? 200_000, output: options.outputLimit ?? 8192 },
-              capabilities: { reasoning, toolcall: true, attachment: false, input: { text: true, image: false }, output: { text: true } },
+              capabilities: {
+                reasoning,
+                toolcall: true,
+                attachment: supportsImage,
+                input: { text: true, image: supportsImage },
+                output: { text: true },
+              },
               ...(efforts.length ? { variants } : {}),
             }];
           }));

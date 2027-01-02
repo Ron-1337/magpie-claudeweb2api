@@ -2,14 +2,39 @@ import { randomUUID, createHash } from 'node:crypto';
 import { BackendError } from './bridge.mjs';
 import { checkSchema, validateInput } from './schema.mjs';
 
-const MAX_BODY = 12 * 1024 * 1024;
+const MAX_BODY = 20 * 1024 * 1024;
 const MAX_TOOL = 1024 * 1024;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_IMAGES = 20;
 const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const fail = message => { throw new BackendError(message, 400); };
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const charCount = text => { let count = 0; for (const char of text) count++; return count; };
 const estimate = text => Math.ceil(charCount(text) / 4);
 const digest = text => createHash('sha256').update(text).digest('hex');
+
+function normalizeImageMediaType(raw) {
+  if (typeof raw !== 'string') return '';
+  const main = raw.split(';')[0].trim().toLowerCase();
+  if (main === 'image/jpg') return 'image/jpeg';
+  if (main === 'image/png' || main === 'image/jpeg' || main === 'image/gif' || main === 'image/webp') return main;
+  return '';
+}
+
+function parseImageBlock(block) {
+  if (!object(block.source)) fail('Invalid image block source');
+  if (block.source.type !== 'base64') fail('Only base64 image sources are supported');
+  const media_type = normalizeImageMediaType(block.source.media_type);
+  if (!media_type) fail(`Unsupported image media_type: ${String(block.source.media_type)}`);
+  if (typeof block.source.data !== 'string') fail('Image source data must be a base64 string');
+  const data = block.source.data.replace(/\s+/g, '');
+  if (!data || !BASE64_RE.test(data)) fail('Invalid base64 image data');
+  const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+  const decodedBytes = Math.floor((data.length * 3) / 4) - padding;
+  if (decodedBytes < 1 || decodedBytes > MAX_IMAGE_BYTES) fail('Image exceeds 10 MiB limit');
+  return { media_type, data, sha256: digest(media_type + '\0' + data) };
+}
 
 export function historyPrefixHash(history, length = history.length) {
   const hash = createHash('sha256');
@@ -20,19 +45,24 @@ export function historyPrefixHash(history, length = history.length) {
   return hash.digest('hex');
 }
 
-function contentText(content, allowTools = true) {
+function contentText(content, allowTools = true, imageCollector = null) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) fail('Message content must be text or content blocks');
   return content.map(block => {
     if (!object(block)) fail('Invalid content block');
     if (block.type === 'text' && typeof block.text === 'string') return block.text;
+    if (block.type === 'image' && imageCollector !== null) {
+      const img = parseImageBlock(block);
+      imageCollector.push(img);
+      return `[Attached image: ${img.media_type}]`;
+    }
     if (allowTools && block.type === 'tool_use' && typeof block.id === 'string' && typeof block.name === 'string' && object(block.input)) {
       return `[Previous tool call]\n${JSON.stringify({ id: block.id, name: block.name, input: block.input })}`;
     }
     if (allowTools && block.type === 'tool_result' && typeof block.tool_use_id === 'string') {
-      return `[Tool result]\n${JSON.stringify({ tool_use_id: block.tool_use_id, is_error: !!block.is_error, content: typeof block.content === 'string' ? block.content : contentText(block.content ?? [], false) })}`;
+      return `[Tool result]\n${JSON.stringify({ tool_use_id: block.tool_use_id, is_error: !!block.is_error, content: typeof block.content === 'string' ? block.content : contentText(block.content ?? [], false, imageCollector) })}`;
     }
-    fail(`Unsupported content block: ${String(block.type)}. This provider accepts text and client tool calls.`);
+    fail(`Unsupported content block: ${String(block.type)}. This provider accepts text, images, and client tool calls.`);
   }).join('\n');
 }
 
@@ -106,11 +136,17 @@ export function prepare(body, options = {}, runtime = {}) {
   const systemText = req.system !== undefined ? contentText(req.system, false) : undefined;
   const normalizedMessages = [];
   const history = [];
+  const allImages = [];
   for (const m of req.messages) {
     if (!object(m) || !['user', 'assistant'].includes(m.role)) fail('Only user and assistant message roles are accepted');
-    const text = contentText(m.content);
-    normalizedMessages.push({ role: m.role, text });
-    history.push(digest(m.role + '\0' + text));
+    const msgImages = m.role === 'user' ? [] : null;
+    const text = contentText(m.content, true, msgImages);
+    const images = msgImages ?? [];
+    if (allImages.length + images.length > MAX_IMAGES) fail(`Too many images (max ${MAX_IMAGES})`);
+    allImages.push(...images);
+    normalizedMessages.push({ role: m.role, text, images });
+    const imgSig = images.length ? '\0' + images.map(img => img.sha256).join(',') : '';
+    history.push(digest(m.role + '\0' + text + imgSig));
   }
 
   const formatFullPrompt = nonce => {
@@ -138,10 +174,22 @@ export function prepare(body, options = {}, runtime = {}) {
     return parts.join('\n\n');
   };
 
+  const deltaImages = fromIndex => {
+    if (!Number.isSafeInteger(fromIndex) || fromIndex < 0 || fromIndex >= normalizedMessages.length) return [];
+    const out = [];
+    for (let i = fromIndex; i < normalizedMessages.length; i++) {
+      for (const img of normalizedMessages[i].images) {
+        out.push({ media_type: img.media_type, data: img.data });
+      }
+    }
+    return out;
+  };
+
   const initialNonce = typeof runtime?.toolNonce === 'string' && runtime.toolNonce.trim()
     ? runtime.toolNonce.trim()
     : randomUUID().replaceAll('-', '');
   const prompt = formatFullPrompt(initialNonce);
+  const fullImages = allImages.map(img => ({ media_type: img.media_type, data: img.data }));
   const prepared = {
     req, tools: active, choice,
     toolNonce: initialNonce,
@@ -161,6 +209,7 @@ export function prepare(body, options = {}, runtime = {}) {
       this.inputTokens = estimate(this.completion.prompt);
     },
     formatDelta,
+    deltaImages,
     completion: {
       conversation_id: req.conversation_id?.trim() ?? '',
       turn_key: randomUUID(),
@@ -169,6 +218,7 @@ export function prepare(body, options = {}, runtime = {}) {
       request_key: digest(JSON.stringify([history, req.model, req.system ?? '', tools, choice, thinking, effort, req.max_tokens, sequences])),
       model: req.model,
       prompt,
+      ...(fullImages.length ? { images: fullImages } : {}),
       effort,
       thinking,
       locale: options.locale ?? 'en-US',

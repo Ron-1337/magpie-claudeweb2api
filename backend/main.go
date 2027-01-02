@@ -49,7 +49,7 @@ func serve(ctx context.Context, in io.Reader, out io.Writer) {
 	// Bound concurrency and memory, independently of Magpie's account limits.
 	slots := make(chan struct{}, 16)
 	scanner := bufio.NewScanner(in)
-	scanner.Buffer(make([]byte, 64<<10), 16<<20)
+	scanner.Buffer(make([]byte, 64<<10), 24<<20)
 	for scanner.Scan() {
 		var cmd command
 		if json.Unmarshal(scanner.Bytes(), &cmd) != nil || cmd.ID == "" {

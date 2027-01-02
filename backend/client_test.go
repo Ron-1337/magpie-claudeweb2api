@@ -414,8 +414,8 @@ func TestModelSelectorFiltersUnavailableModelsAndFallback(t *testing.T) {
 					"models": [
 						{"id":"claude-fable-5-2","name":"Fable 5.2","section":"main","disabled":true,"disabled_reason":{"type":"upgrade_required","required_plan":"pro"}},
 						{"id":"claude-opus-5-6","name":"Opus 5.6","section":"main","disabled":true,"disabled_reason":{"type":"upgrade_required","required_plan":"pro"}},
-						{"id":"claude-sonnet-5-6","name":"Sonnet 5.6","section":"main","hard_limit":950000,"thinking":{"type":"effort_and_mode","effort_options":[{"id":"low"},{"id":"medium"},{"id":"high"},{"id":"xhigh"},{"id":"max"}],"mode_options":[{"id":"auto"}]}},
-						{"id":"claude-haiku-5-5","name":"Haiku 5.5","section":"main","hard_limit":950000,"thinking":{"type":"effort_and_mode"}},
+						{"id":"claude-sonnet-5-6","name":"Sonnet 5.6","section":"main","hard_limit":950000,"capabilities":{"mm_images":true},"thinking":{"type":"effort_and_mode","effort_options":[{"id":"low"},{"id":"medium"},{"id":"high"},{"id":"xhigh"},{"id":"max"}],"mode_options":[{"id":"auto"}]}},
+						{"id":"claude-haiku-5-5","name":"Haiku 5.5","section":"main","hard_limit":950000,"capabilities":{"mm_images":false},"thinking":{"type":"effort_and_mode"}},
 						{"id":"claude-sonnet-5-5","name":"Sonnet 5.5","section":"overflow"},
 						{"id":"claude-opus-4-5-20251101","name":"Opus 4.5","section":"deprecated","disabled":true}
 					]
@@ -448,6 +448,9 @@ func TestModelSelectorFiltersUnavailableModelsAndFallback(t *testing.T) {
 	}
 	if strings.Join(cat.Models[0].Efforts, ",") != "low,medium,high,xhigh,max" || strings.Join(cat.Models[0].ThinkingModes, ",") != "auto" {
 		t.Fatalf("unexpected efforts/modes on model selector: %+v", cat.Models[0])
+	}
+	if !cat.Models[0].SupportsImages || cat.Models[1].SupportsImages {
+		t.Fatalf("unexpected mm_images parsing: m0=%+v m1=%+v", cat.Models[0], cat.Models[1])
 	}
 	// Cached call must not re-hit upstream.
 	if _, err := cFree.accountCatalog(context.Background(), false); err != nil {
@@ -727,5 +730,108 @@ func TestHTTPConnectProxyWithBasicAuth(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "407") {
 		t.Fatalf("expected 407 status in proxy error: %q", err.Error())
+	}
+}
+
+func TestImageUploadAndCompletionFiles(t *testing.T) {
+	var uploadCount atomic.Int32
+	var mu sync.Mutex
+	var uploadedContentTypes []string
+	var uploadedBodies [][]byte
+	var completionFiles [][]string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/organizations":
+			fmt.Fprint(w, `[{"uuid":"org-img"}]`)
+		case r.Method == "POST" && r.URL.Path == "/api/org-img/upload":
+			n := uploadCount.Add(1)
+			mr, err := r.MultipartReader()
+			if err != nil {
+				t.Errorf("expected multipart upload, got err=%v", err)
+				w.WriteHeader(400)
+				return
+			}
+			part, err := mr.NextPart()
+			if err != nil {
+				t.Errorf("missing file part: %v", err)
+				w.WriteHeader(400)
+				return
+			}
+			data, _ := io.ReadAll(part)
+			mu.Lock()
+			uploadedContentTypes = append(uploadedContentTypes, part.Header.Get("Content-Type"))
+			uploadedBodies = append(uploadedBodies, data)
+			mu.Unlock()
+			fmt.Fprintf(w, `{"file_uuid":"file-uuid-%d"}`, n)
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/chat_conversations"):
+			fmt.Fprint(w, `{"uuid":"conv-img"}`)
+		case r.Method == "DELETE":
+			w.WriteHeader(204)
+		case strings.HasSuffix(r.URL.Path, "/completion"):
+			var body struct {
+				Files []string `json:"files"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			completionFiles = append(completionFiles, body.Files)
+			mu.Unlock()
+			fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+
+	c, err := newClient(server.URL, "", credentials{Key: "img-acc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeClients([]*client{c})
+
+	img1Bytes := []byte("PNG-BYTES-ONE")
+	img2Bytes := []byte("WEBP-BYTES-TWO")
+	img1 := imageAttachment{MediaType: "image/png", Data: base64.StdEncoding.EncodeToString(img1Bytes)}
+	img2 := imageAttachment{MediaType: "image/webp", Data: base64.StdEncoding.EncodeToString(img2Bytes)}
+
+	// Turn 1: uploads img1 and sends files: ["file-uuid-1"].
+	if err := c.complete(context.Background(), completion{
+		ConversationID: "img-sess", Model: "claude-sonnet-5-6", ContextKey: "ctx", RequestKey: "rk1",
+		History: []string{"u1"}, Prompt: "look at img1", Images: []imageAttachment{img1},
+	}, func() {}, func(json.RawMessage) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 2 (delta without new images): must NOT re-upload img1 and must send empty files.
+	if err := c.complete(context.Background(), completion{
+		ConversationID: "img-sess", Model: "claude-sonnet-5-6", ContextKey: "ctx", RequestKey: "rk2",
+		History: []string{"u1", "a1", "u2"}, Prompt: "full", DeltaPrompt: "follow-up text",
+		BaseHistoryLength: 1, Images: []imageAttachment{img1},
+	}, func() {}, func(json.RawMessage) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 3 (delta with img2): uploads ONLY img2 and sends files: ["file-uuid-2"].
+	if err := c.complete(context.Background(), completion{
+		ConversationID: "img-sess", Model: "claude-sonnet-5-6", ContextKey: "ctx", RequestKey: "rk3",
+		History: []string{"u1", "a1", "u2", "a2", "u3"}, Prompt: "full", DeltaPrompt: "now look at img2",
+		BaseHistoryLength: 3, Images: []imageAttachment{img1, img2}, DeltaImages: []imageAttachment{img2},
+	}, func() {}, func(json.RawMessage) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if uploadCount.Load() != 2 {
+		t.Fatalf("expected exactly 2 uploads, got %d", uploadCount.Load())
+	}
+	if uploadedContentTypes[0] != "image/png" || !bytes.Equal(uploadedBodies[0], img1Bytes) {
+		t.Fatalf("unexpected upload 1: ct=%q body=%q", uploadedContentTypes[0], uploadedBodies[0])
+	}
+	if uploadedContentTypes[1] != "image/webp" || !bytes.Equal(uploadedBodies[1], img2Bytes) {
+		t.Fatalf("unexpected upload 2: ct=%q body=%q", uploadedContentTypes[1], uploadedBodies[1])
+	}
+	if len(completionFiles) != 3 || len(completionFiles[0]) != 1 || completionFiles[0][0] != "file-uuid-1" || len(completionFiles[1]) != 0 || len(completionFiles[2]) != 1 || completionFiles[2][0] != "file-uuid-2" {
+		t.Fatalf("unexpected completion files across turns: %+v", completionFiles)
 	}
 }

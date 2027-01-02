@@ -18,7 +18,7 @@ export class BackendError extends Error {
 
 const MAX_QUEUE = 8 * 1024 * 1024;
 const MAX_LINE = 4 * 1024 * 1024;
-const MAX_COMMAND = 16 * 1024 * 1024 - 1;
+const MAX_COMMAND = 24 * 1024 * 1024 - 1;
 const SHA256_RE = /^[a-f0-9]{64}$/i;
 
 function loadPackageMeta() {

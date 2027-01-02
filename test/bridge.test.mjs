@@ -51,7 +51,7 @@ test('real Go backend: model discovery, streaming, account isolation, cancellati
   const origin = `http://127.0.0.1:${server.address().port}`;
   const command = (method, key, extra = {}) => ({ method, origin, auth: { key }, ...extra });
   assert.deepEqual(await bridge.call(command('models', 'account-one')), ['model-a']);
-  await assert.rejects(bridge.call(command('models', 'account-one', { extra: 'x'.repeat(16 * 1024 * 1024) })), error => error.status === 413);
+  await assert.rejects(bridge.call(command('models', 'account-one', { extra: 'x'.repeat(24 * 1024 * 1024) })), error => error.status === 413);
   // Rejected oversized input must leave the shared backend usable.
   assert.deepEqual(await bridge.call(command('models', 'account-two')), ['model-a']);
   await assert.rejects(bridge.call(command('models', 'expired')), error => error.status === 401 && error.signIn === 'expired' && !error.message.includes('do-not-leak'));

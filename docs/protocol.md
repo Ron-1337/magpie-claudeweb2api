@@ -6,7 +6,7 @@
 
 `max_tokens` 同样采用每个估算 token 约 4 个 Unicode 字符的输出上限，最多 4 Mi 字符；达到上限返回 `max_tokens` 并取消上游。工具参数不会被截成无效 JSON，超出预算则报错。上游的 `max_tokens` 和 `refusal` 结束原因会保留。`stop_sequences` 最多 64 个，每个不超过 8192 个 UTF-16 单元；流式输出仅暂存可能匹配停止词的尾部。
 
-网页接口不能等价实现官方 API 的采样参数或 system 优先级；角色和工具定义序列化进 prompt。工具 JSON Schema 校验覆盖类型、required、properties、additionalProperties、items、enum、const、本地 `$ref`、allOf / anyOf / oneOf / not、数值上下界、字符串长度、数组长度和唯一性、对象属性数量。字符串长度按 Unicode 字符计，枚举中的对象不受键顺序影响。外部引用在请求准备阶段拒绝；递归和校验操作量受限。未列出的约束（如 pattern、format、multipleOf 和条件 schema）由客户端工具验证，不宣称实现完整 JSON Schema。
+网页接口不能等价实现官方 API 的采样参数或 system 优先级；角色和工具定义序列化进 prompt。图片支持 `user` 消息与 `tool_result` 内的 base64 块（PNG/JPEG/GIF/WebP，单图上限 10 MiB、单次最多 20 张），经 `POST /api/{org}/upload` 上传并作为 `files` 传入 `/completion`（增量续聊时仅上传新增轮次的图片；不支持远端 URL 拉取）。工具 JSON Schema 校验覆盖类型、required、properties、additionalProperties、items、enum、const、本地 `$ref`、allOf / anyOf / oneOf / not、数值上下界、字符串长度、数组长度和唯一性、对象属性数量。字符串长度按 Unicode 字符计，枚举中的对象不受键顺序影响。外部引用在请求准备阶段拒绝；递归和校验操作量受限。未列出的约束（如 pattern、format、multipleOf 和条件 schema）由客户端工具验证，不宣称实现完整 JSON Schema。
 
 多组织账号优先使用 Cookie 的 `lastActiveOrg`，但必须在账号组织列表中验证归属；过期或无归属的提示回退到第一个可用组织。查询 `/api/organizations` 时同时检查选中组织的未过期 `active_flags`：`banned` 立即拒绝（HTTP 403）并暂停该凭据，`restricted` 返回 HTTP 429 并按 `expires_at` 触发冷却。模型发现最多等待 20 秒。一个流的消费者过慢时，只取消该请求，保留其他账号的请求和后端浏览器身份。
 

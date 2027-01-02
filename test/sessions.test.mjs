@@ -486,3 +486,146 @@ test('A -> B -> A -> B account failover preserves each account conversation and 
   await stop();
   assert.equal(host.exitCode, 0);
 });
+
+test('image input declares image capability, uploads via /api/{org}/upload, and sends only delta images on follow-up', { timeout: 30_000 }, async t => {
+  let uploads = 0;
+  const seenFiles = [];
+  const server = http.createServer((req, res) => {
+    if (req.url === '/api/organizations') {
+      return res.end(JSON.stringify([{ uuid: 'org-vis', analytics_subscription_plan: 'claude_free', capabilities: ['chat'] }]));
+    }
+    if (req.url === '/api/account') {
+      return res.end(JSON.stringify({ email_address: 'vision@example.com' }));
+    }
+    if (req.url === '/api/organizations/org-vis/model_selector/chat') {
+      return res.end(JSON.stringify({
+        model_selector_config: [{
+          id: 'chat',
+          models: [
+            {
+              id: 'claude-sonnet-5-6',
+              name: 'Sonnet 5.6',
+              section: 'main',
+              capabilities: { mm_images: true },
+              thinking: { type: 'effort_and_mode', effort_options: [{ id: 'medium' }] },
+            },
+          ],
+        }],
+      }));
+    }
+    if (req.method === 'POST' && req.url === '/api/org-vis/upload') {
+      req.resume();
+      req.on('end', () => {
+        res.end(JSON.stringify({ file_uuid: `vis-file-${++uploads}` }));
+      });
+      return;
+    }
+    if (req.method === 'DELETE') {
+      res.writeHead(204);
+      return res.end();
+    }
+    if (req.url.endsWith('/chat_conversations')) {
+      return res.end('{"uuid":"conv-vis"}');
+    }
+    if (req.url.endsWith('/completion')) {
+      let body = '';
+      req.on('data', part => { body += part; });
+      req.on('end', () => {
+        const parsed = JSON.parse(body);
+        seenFiles.push(parsed.files ?? []);
+        res.setHeader('content-type', 'text/event-stream');
+        res.end(`data: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'saw-' + seenFiles.length } })}\n\ndata: {"type":"message_stop"}\n\n`);
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+
+  const host = fork(new URL('./fixtures/plugin-host.mjs', import.meta.url), [], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  let sequence = 0;
+  const pending = new Map();
+  host.on('message', ({ id, result, error }) => {
+    const task = pending.get(id);
+    if (!task) return;
+    pending.delete(id);
+    if (error) task.reject(new Error(error));
+    else task.resolve(result);
+  });
+  const fail = error => { for (const task of pending.values()) task.reject(error); pending.clear(); };
+  host.on('error', fail);
+  host.on('exit', () => fail(new Error('Test plugin host exited')));
+  const rpc = (action, value) => new Promise((resolve, reject) => {
+    const id = ++sequence;
+    pending.set(id, { resolve, reject });
+    host.send({ id, action, value }, error => { if (error) { pending.delete(id); reject(error); } });
+  });
+  const stop = async () => {
+    if (host.exitCode !== null || host.signalCode !== null) return;
+    const exited = once(host, 'exit');
+    host.send({ action: 'exit' });
+    await exited;
+  };
+  t.after(async () => {
+    await stop();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+
+  await rpc('load', { origin: `http://127.0.0.1:${server.address().port}`, proxy: 'direct', persistUsageCache: false });
+  const auth = { type: 'api', key: 'vision-acc' };
+
+  const listed = await rpc('models', { auth, refresh: true });
+  assert.equal(listed.ok, true);
+  assert.equal(listed.details['claude-sonnet-5-6'].capabilities.input.image, true);
+  assert.equal(listed.details['claude-sonnet-5-6'].capabilities.attachment, true);
+
+  const png1 = Buffer.from('test-png-data-1').toString('base64');
+  const png2 = Buffer.from('test-png-data-2').toString('base64');
+  const messages = [
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'what is in image 1?' },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: png1 } },
+      ],
+    },
+  ];
+  const r1 = await rpc('fetch', {
+    url: 'https://claude-web.invalid/v1/messages',
+    init: { method: 'POST', headers: { 'x-magpie-session': 'vis-sess' }, body: JSON.stringify({ model: 'claude-sonnet-5-6', max_tokens: 100, messages }) },
+    auth,
+  });
+  assert.equal(r1.status, 200);
+  const a1 = JSON.parse(r1.body).content[0].text;
+
+  // Turn 2: text-only follow-up must NOT re-upload image 1.
+  messages.push({ role: 'assistant', content: a1 }, { role: 'user', content: 'thanks, any more details?' });
+  const r2 = await rpc('fetch', {
+    url: 'https://claude-web.invalid/v1/messages',
+    init: { method: 'POST', headers: { 'x-magpie-session': 'vis-sess' }, body: JSON.stringify({ model: 'claude-sonnet-5-6', max_tokens: 100, messages }) },
+    auth,
+  });
+  assert.equal(r2.status, 200);
+  const a2 = JSON.parse(r2.body).content[0].text;
+
+  // Turn 3: tool_result with image 2 uploads ONLY image 2.
+  messages.push(
+    { role: 'assistant', content: a2 },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: png2 } }] }] },
+  );
+  const r3 = await rpc('fetch', {
+    url: 'https://claude-web.invalid/v1/messages',
+    init: { method: 'POST', headers: { 'x-magpie-session': 'vis-sess' }, body: JSON.stringify({ model: 'claude-sonnet-5-6', max_tokens: 100, messages }) },
+    auth,
+  });
+  assert.equal(r3.status, 200);
+
+  assert.equal(uploads, 2);
+  assert.deepEqual(seenFiles, [['vis-file-1'], [], ['vis-file-2']]);
+
+  await stop();
+  assert.equal(host.exitCode, 0);
+});

@@ -49,10 +49,57 @@ test('tool results retain ids, errors and content in the next model prompt', () 
 });
 
 test('unsupported modalities and signed thinking history fail clearly', () => {
-  assert.throws(() => prepare(request({ messages: [{ role: 'user', content: [{ type: 'image', source: {} }] }] })), /Unsupported content/);
+  assert.throws(() => prepare(request({ messages: [{ role: 'user', content: [{ type: 'image', source: {} }] }] })), /base64/i);
+  assert.throws(() => prepare(request({ messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'url', url: 'https://example.com/a.png' } }] }] })), /base64/i);
+  assert.throws(() => prepare(request({ messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/svg+xml', data: 'PHN2Zz4=' } }] }] })), /media_type/i);
+  assert.throws(() => prepare(request({ messages: [{ role: 'user', content: [{ type: 'document', source: {} }] }] })), /Unsupported content/);
   assert.throws(() => prepare(request({ messages: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'private reasoning', signature: 'signed' }] }] })), /Unsupported content/);
   assert.throws(() => prepare(request({ tools: [tool, tool] })), /unique/);
   assert.throws(() => prepare(request({ tool_choice: { type: 'tool', name: 'Read' } })), /undefined/);
+});
+
+test('base64 images in user messages and tool_result blocks are extracted and scoped per delta turn', () => {
+  const png1 = Buffer.from('fake-png-one').toString('base64');
+  const jpg2 = Buffer.from('fake-jpg-two').toString('base64');
+  const p = prepare(request({
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'describe this' },
+          { type: 'image', source: { type: 'base64', media_type: 'image/png', data: png1 } },
+        ],
+      },
+      { role: 'assistant', content: 'saw image 1' },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_img',
+            content: [
+              { type: 'text', text: 'screenshot loaded' },
+              { type: 'image', source: { type: 'base64', media_type: 'image/jpg', data: jpg2 } },
+            ],
+          },
+        ],
+      },
+    ],
+  }));
+  assert.deepEqual(p.completion.images, [
+    { media_type: 'image/png', data: png1 },
+    { media_type: 'image/jpeg', data: jpg2 },
+  ]);
+  assert.deepEqual(p.deltaImages(2), [{ media_type: 'image/jpeg', data: jpg2 }]);
+
+  // Changing image bytes changes the message history hash.
+  const other = prepare(request({
+    messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: jpg2 } }] }],
+  }));
+  const firstOnly = prepare(request({
+    messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: png1 } }] }],
+  }));
+  assert.notEqual(other.completion.history[0], firstOnly.completion.history[0]);
 });
 
 test('invalid thinking settings fail and thinking mode changes invalidate conversation fingerprints', () => {

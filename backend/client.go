@@ -6,11 +6,14 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
+	"net/textproto"
 	"net/url"
 	"regexp"
 	"strings"
@@ -23,8 +26,12 @@ import (
 )
 
 const (
-	maxEventBytes = 2 << 20
-	catalogTTL    = 5 * time.Minute
+	maxEventBytes    = 2 << 20
+	catalogTTL       = 5 * time.Minute
+	maxImageBytes    = 10 << 20
+	maxImagesPerTurn = 20
+	uploadCacheTTL   = 15 * time.Minute
+	maxUploadCache   = 32
 )
 
 type modelInfo struct {
@@ -32,8 +39,19 @@ type modelInfo struct {
 	Name             string   `json:"name,omitempty"`
 	ContextLimit     int      `json:"contextLimit,omitempty"`
 	SupportsThinking bool     `json:"supportsThinking,omitempty"`
+	SupportsImages   bool     `json:"supportsImages,omitempty"`
 	Efforts          []string `json:"efforts,omitempty"`
 	ThinkingModes    []string `json:"thinkingModes,omitempty"`
+}
+
+type imageAttachment struct {
+	MediaType string `json:"media_type"`
+	Data      string `json:"data"`
+}
+
+type uploadedFile struct {
+	uuid string
+	at   time.Time
 }
 
 type accountCatalog struct {
@@ -124,7 +142,9 @@ func safeEndpointPath(raw string) string {
 		case "chat_conversations":
 			parts[i] = "{conv}"
 		default:
-			if reUUIDSeg.MatchString(parts[i]) {
+			if parts[i-1] == "api" && i+1 < len(parts) && parts[i+1] == "upload" {
+				parts[i] = "{org}"
+			} else if reUUIDSeg.MatchString(parts[i]) {
 				parts[i] = "{id}"
 			}
 		}
@@ -205,6 +225,7 @@ type client struct {
 	tier          string
 	guard         *accountGuard
 	conversations map[string]*conversation
+	uploadedFiles map[[32]byte]uploadedFile
 	catalog       *accountCatalog
 	catalogAt     time.Time
 }
@@ -280,22 +301,28 @@ func newClient(base, proxy string, auth credentials) (*client, error) {
 		return nil, &apiError{Status: 502, Message: msg}
 	}
 	// Organization cookies are hints, not validated identifiers: query the account instead.
-	return &client{http: h, base: strings.TrimRight(base, "/"), cookie: cookie, orgLock: make(chan struct{}, 1), guard: &accountGuard{slot: make(chan struct{}, 1)}, conversations: make(map[string]*conversation)}, nil
+	return &client{http: h, base: strings.TrimRight(base, "/"), cookie: cookie, orgLock: make(chan struct{}, 1), guard: &accountGuard{slot: make(chan struct{}, 1)}, conversations: make(map[string]*conversation), uploadedFiles: make(map[[32]byte]uploadedFile)}, nil
 }
 
 func (c *client) request(ctx context.Context, method, path string, body any, referer string) (*http.Response, error) {
-	if err := c.guard.restriction(); err != nil {
-		return nil, err
-	}
 	var r io.Reader
+	contentType := ""
 	if body != nil {
 		b, e := json.Marshal(body)
 		if e != nil {
 			return nil, e
 		}
 		r = bytes.NewReader(b)
+		contentType = "application/json"
 	}
-	req, e := http.NewRequestWithContext(ctx, method, c.base+path, r)
+	return c.requestRaw(ctx, method, path, r, contentType, referer)
+}
+
+func (c *client) requestRaw(ctx context.Context, method, path string, body io.Reader, contentType, referer string) (*http.Response, error) {
+	if err := c.guard.restriction(); err != nil {
+		return nil, err
+	}
+	req, e := http.NewRequestWithContext(ctx, method, c.base+path, body)
 	if e != nil {
 		return nil, &apiError{Status: 400, Message: "Invalid upstream request"}
 	}
@@ -313,8 +340,8 @@ func (c *client) request(ctx context.Context, method, path string, body any, ref
 	req.Header.Set("Referer", c.base+referer)
 	req.Header.Set("anthropic-client-platform", "web_claude_ai")
 	req.Header.Set("anthropic-device-id", cookieValue(c.cookie, "anthropic-device-id"))
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 	resp, e := c.http.Do(req)
 	if e != nil {
@@ -551,7 +578,10 @@ func (c *client) fetchModelSelector(ctx context.Context, org string) ([]modelInf
 				Disabled       bool            `json:"disabled"`
 				DisabledReason json.RawMessage `json:"disabled_reason"`
 				HardLimit      int             `json:"hard_limit"`
-				Thinking       struct {
+				Capabilities   struct {
+					MMImages *bool `json:"mm_images"`
+				} `json:"capabilities"`
+				Thinking struct {
 					Type          string `json:"type"`
 					EffortOptions []struct {
 						ID string `json:"id"`
@@ -610,11 +640,16 @@ func (c *client) fetchModelSelector(ctx context.Context, org string) ([]modelInf
 				modes = append(modes, mid)
 			}
 		}
+		supportsImages := true
+		if m.Capabilities.MMImages != nil {
+			supportsImages = *m.Capabilities.MMImages
+		}
 		out = append(out, modelInfo{
 			ID:               id,
 			Name:             strings.TrimSpace(m.Name),
 			ContextLimit:     m.HardLimit,
 			SupportsThinking: (thinkType != "" && thinkType != "none") || len(efforts) > 0,
+			SupportsImages:   supportsImages,
 			Efforts:          efforts,
 			ThinkingModes:    modes,
 		})
@@ -650,7 +685,7 @@ func (c *client) fetchBootstrapModels(ctx context.Context, org, tier string) ([]
 			continue
 		}
 		seen[id] = true
-		out = append(out, modelInfo{ID: id})
+		out = append(out, modelInfo{ID: id, SupportsImages: true})
 	}
 	if len(out) == 0 {
 		return nil, &apiError{Status: 502, Message: "Claude model catalog is empty"}
@@ -761,20 +796,131 @@ func (c *client) deleteWithContext(ctx context.Context, conv string) {
 	}
 }
 
+func normalizeImageMediaType(raw string) (string, string, bool) {
+	mainType := strings.ToLower(strings.TrimSpace(strings.Split(raw, ";")[0]))
+	switch mainType {
+	case "image/png":
+		return "image/png", "image.png", true
+	case "image/jpeg", "image/jpg":
+		return "image/jpeg", "image.jpg", true
+	case "image/gif":
+		return "image/gif", "image.gif", true
+	case "image/webp":
+		return "image/webp", "image.webp", true
+	default:
+		return "", "", false
+	}
+}
+
+func (c *client) uploadImages(ctx context.Context, org string, images []imageAttachment, referer string) ([]string, error) {
+	if len(images) == 0 {
+		return nil, nil
+	}
+	if len(images) > maxImagesPerTurn {
+		return nil, &apiError{Status: 400, Message: fmt.Sprintf("Too many images (max %d)", maxImagesPerTurn)}
+	}
+	now := time.Now()
+	for k, entry := range c.uploadedFiles {
+		if now.Sub(entry.at) >= uploadCacheTTL {
+			delete(c.uploadedFiles, k)
+		}
+	}
+	uuids := make([]string, 0, len(images))
+	for _, img := range images {
+		mediaType, filename, ok := normalizeImageMediaType(img.MediaType)
+		if !ok {
+			return nil, &apiError{Status: 400, Message: "Unsupported image media_type"}
+		}
+		cleaned := strings.Map(func(r rune) rune {
+			if unicode.IsSpace(r) {
+				return -1
+			}
+			return r
+		}, img.Data)
+		if cleaned == "" {
+			return nil, &apiError{Status: 400, Message: "Empty image data"}
+		}
+		raw, err := base64.StdEncoding.DecodeString(cleaned)
+		if err != nil || len(raw) == 0 {
+			return nil, &apiError{Status: 400, Message: "Invalid base64 image data"}
+		}
+		if len(raw) > maxImageBytes {
+			return nil, &apiError{Status: 400, Message: "Image exceeds 10 MiB limit"}
+		}
+		h := sha256.New()
+		_, _ = h.Write([]byte(org))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(mediaType))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(raw)
+		var cacheKey [32]byte
+		copy(cacheKey[:], h.Sum(nil))
+		if cached, found := c.uploadedFiles[cacheKey]; found && time.Since(cached.at) < uploadCacheTTL {
+			uuids = append(uuids, cached.uuid)
+			continue
+		}
+
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		partHeader := make(textproto.MIMEHeader)
+		partHeader.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, filename))
+		partHeader.Set("Content-Type", mediaType)
+		part, err := mw.CreatePart(partHeader)
+		if err != nil {
+			return nil, &apiError{Status: 502, Message: "Could not encode image upload"}
+		}
+		if _, err := part.Write(raw); err != nil {
+			return nil, &apiError{Status: 502, Message: "Could not encode image upload"}
+		}
+		if err := mw.Close(); err != nil {
+			return nil, &apiError{Status: 502, Message: "Could not finalize image upload"}
+		}
+
+		resp, err := c.requestRaw(ctx, "POST", "/api/"+url.PathEscape(org)+"/upload", bytes.NewReader(buf.Bytes()), mw.FormDataContentType(), referer)
+		if err != nil {
+			return nil, err
+		}
+		var result struct {
+			FileUUID string `json:"file_uuid"`
+		}
+		decErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result)
+		resp.Body.Close()
+		if decErr != nil || strings.TrimSpace(result.FileUUID) == "" {
+			return nil, &apiError{Status: 502, Message: "Claude image upload returned no file_uuid"}
+		}
+		fileUUID := strings.TrimSpace(result.FileUUID)
+		if len(c.uploadedFiles) >= maxUploadCache {
+			var oldestKey [32]byte
+			var oldestAt time.Time
+			for k, entry := range c.uploadedFiles {
+				if oldestAt.IsZero() || entry.at.Before(oldestAt) {
+					oldestKey, oldestAt = k, entry.at
+				}
+			}
+			delete(c.uploadedFiles, oldestKey)
+		}
+		c.uploadedFiles[cacheKey] = uploadedFile{uuid: fileUUID, at: time.Now()}
+		uuids = append(uuids, fileUUID)
+	}
+	return uuids, nil
+}
+
 type completion struct {
-	ConversationID    string   `json:"conversation_id"`
-	History           []string `json:"history"`
-	ContextKey        string   `json:"context_key"`
-	RequestKey        string   `json:"request_key"`
-	TurnKey           string   `json:"turn_key"`
-	Model             string   `json:"model"`
-	Prompt            string   `json:"prompt"`
-	DeltaPrompt       string   `json:"delta_prompt,omitempty"`
-	BaseHistoryLength int      `json:"base_history_length,omitempty"`
-	Effort            string   `json:"effort"`
-	Thinking          string   `json:"thinking"`
-	Locale            string   `json:"locale"`
-	Timezone          string   `json:"timezone"`
+	ConversationID    string            `json:"conversation_id"`
+	History           []string          `json:"history"`
+	ContextKey        string            `json:"context_key"`
+	RequestKey        string            `json:"request_key"`
+	TurnKey           string            `json:"turn_key"`
+	Model             string            `json:"model"`
+	Prompt            string            `json:"prompt"`
+	DeltaPrompt       string            `json:"delta_prompt,omitempty"`
+	BaseHistoryLength int               `json:"base_history_length,omitempty"`
+	Images            []imageAttachment `json:"images,omitempty"`
+	DeltaImages       []imageAttachment `json:"delta_images,omitempty"`
+	Effort            string            `json:"effort"`
+	Thinking          string            `json:"thinking"`
+	Locale            string            `json:"locale"`
+	Timezone          string            `json:"timezone"`
 }
 
 func (c *client) complete(ctx context.Context, p completion, head func(), emit func(json.RawMessage) error) error {
@@ -827,12 +973,24 @@ func (c *client) complete(ctx context.Context, p completion, head func(), emit f
 	if e != nil {
 		return e
 	}
+	imagesToUpload := p.Images
+	if usedBaseLen > 0 {
+		imagesToUpload = p.DeltaImages
+	}
+	fileUUIDs, e := c.uploadImages(ctx, org, imagesToUpload, "/chat/"+conv)
+	if e != nil {
+		return e
+	}
+	filesField := any([]any{})
+	if len(fileUUIDs) > 0 {
+		filesField = fileUUIDs
+	}
 	assistant := uuid()
 	body := map[string]any{
 		"prompt": promptToSend, "model": p.Model, "effort": p.Effort, "thinking_mode": p.Thinking,
 		"timezone": p.Timezone, "locale": p.Locale, "parent_message_uuid": parent,
 		"turn_message_uuids": map[string]string{"human_message_uuid": uuid(), "assistant_message_uuid": assistant},
-		"tools":              []any{}, "attachments": []any{}, "files": []any{}, "sync_sources": []any{}, "rendering_mode": "messages",
+		"tools":              []any{}, "attachments": []any{}, "files": filesField, "sync_sources": []any{}, "rendering_mode": "messages",
 		"create_conversation_params": map[string]any{"name": "", "model": p.Model, "include_conversation_preferences": true, "is_temporary": true, "tool_search_mode": "auto"},
 	}
 	resp, e := c.request(ctx, "POST", "/api/organizations/"+url.PathEscape(org)+"/chat_conversations/"+url.PathEscape(conv)+"/completion", body, "/chat/"+conv)
